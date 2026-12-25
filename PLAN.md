@@ -1,6 +1,6 @@
 # TrackGame plan
 
-Decisions made 2026-12-25 (section 9). Stage 0 is built, but has not run on Windows yet. "TrackGame" is a working title.
+Decisions made 2026-12-25 (section 9). Stage 0 is built and runs on macOS. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
 
 ## 1. The game
 

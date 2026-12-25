@@ -12,6 +12,12 @@ cargo run -- --picture map.png    # opens the game, saves a picture and quits
 
 `rust-toolchain.toml` chooses the Apple Silicon toolchain. On Windows, set `RUSTUP_TOOLCHAIN=stable` first.
 
+GitHub checks macOS on every push. The Windows check is slow and only runs when you start it:
+
+```bash
+gh workflow run check.yml
+```
+
 ## Layout
 
 | Folder | What it holds |

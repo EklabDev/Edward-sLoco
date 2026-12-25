@@ -1,16 +1,19 @@
-# Tests the game, builds it, and opens it once, on Windows and macOS.
+# Tests the game, builds it, and opens it once.
+# Every push checks macOS. Windows takes long, so it only runs when started by
+# hand: "Run workflow" in the Actions tab, or `gh workflow run check.yml`.
 name: Check
 
 on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.ref }}
+  group: check-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -20,11 +23,8 @@ env:
 
 jobs:
   check:
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [windows-latest, macos-26]
-    runs-on: ${{ matrix.os }}
+    name: ${{ github.event_name == 'workflow_dispatch' && 'Windows' || 'macOS' }}
+    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'windows-latest' || 'macos-26' }}
     timeout-minutes: 90
     defaults:
       run:
@@ -36,11 +36,11 @@ jobs:
       - run: cargo test --release --locked --workspace
       - run: cargo build --release --locked
       - name: Open the map and take a picture of it
-        run: ./target/release/trackgame --picture map-${{ matrix.os }}.png
+        run: ./target/release/trackgame --picture map.png
       - uses: actions/upload-artifact@v7
         with:
-          name: trackgame-${{ matrix.os }}
+          name: trackgame-${{ runner.os }}
           path: |
             target/release/trackgame
             target/release/trackgame.exe
-            map-*.png
+            map.png
