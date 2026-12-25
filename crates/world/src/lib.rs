@@ -1,6 +1,11 @@
-//! The world that the player builds: for now, its size and its scale.
+//! The world that the player builds: the map, its scale, and the city on it.
 //! Knows nothing about windows or graphics.
 
+pub mod city;
+mod stroke;
+
+pub use city::{City, Command, Laid, On};
+pub use stroke::stroke;
 use glam::{DVec3, Vec3};
 
 /// Metres in the world for one millimetre of track. Track is a 1:87 model with

@@ -1,0 +1,166 @@
+//! Two ways to look at the world: from the sky, and from a seat.
+
+use crate::train::{self, Yard};
+use crate::{Ask, Pointer, Step, Town};
+use bevy::input::gestures::PinchGesture;
+use bevy::prelude::*;
+use std::f32::consts::{FRAC_PI_2, PI};
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<View>().init_resource::<Sky>().add_systems(Startup, setup).add_systems(Update, (ask.in_set(Step::Change), (sky, sit).chain().in_set(Step::Look)));
+}
+
+#[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
+pub enum View {
+    #[default]
+    Sky,
+    /// In a vehicle, turned so far to the left and up.
+    Seat { car: usize, seat: usize, yaw: f32, pitch: f32 },
+}
+
+/// A view from above: what it looks at, from which side, how steeply, and from
+/// how far.
+#[derive(Clone, Copy)]
+struct Aim {
+    focus: Vec3,
+    yaw: f32,
+    pitch: f32,
+    far: f32,
+}
+
+impl Aim {
+    fn place(&self) -> Transform {
+        let turn = Quat::from_euler(EulerRot::YXZ, self.yaw, -self.pitch, 0.0);
+        Transform::from_translation(self.focus + turn * Vec3::Z * self.far).with_rotation(turn)
+    }
+}
+
+#[derive(Resource)]
+struct Sky {
+    /// Where it should be. The camera follows softly.
+    aim: Aim,
+    now: Aim,
+}
+
+impl Default for Sky {
+    fn default() -> Self {
+        let aim = Aim { focus: Vec3::ZERO, yaw: 0.45, pitch: 0.75, far: 230.0 };
+        Self { aim, now: aim }
+    }
+}
+
+const LOWEST: f32 = 0.1;
+const NEAREST: f32 = 6.0;
+
+fn setup(mut commands: Commands, sky: Res<Sky>) {
+    commands.spawn((
+        Name::new("Camera"),
+        Camera3d::default(),
+        // Near enough for a seat, and far enough to see all of the largest map.
+        Projection::Perspective(PerspectiveProjection { near: 0.05, far: 8000.0, fov: 0.8, ..default() }),
+        sky.now.place(),
+    ));
+}
+
+fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sky>, yard: Res<Yard>, mut town: ResMut<Town>, time: Res<Time<Real>>) {
+    for a in asked.read() {
+        match *a {
+            Ask::Ride if yard.cars() > 0 => *view = View::Seat { car: 0, seat: 0, yaw: 0.0, pitch: 0.0 },
+            Ask::Ride => town.say(&time, "Put a train on the track first.", true),
+            Ask::NextSeat => {
+                if let View::Seat { car, seat, yaw, pitch } = &mut *view {
+                    *seat += 1;
+                    if *seat >= train::seats(*car, &town).len() {
+                        (*car, *seat) = ((*car + 1) % yard.cars().max(1), 0);
+                    }
+                    (*yaw, *pitch) = (0.0, 0.0);
+                }
+            }
+            Ask::Leave if *view != View::Sky => {
+                *view = View::Sky;
+                // Up from where the train is.
+                if let Some(at) = train::middle(&yard) {
+                    sky.aim.focus = at.with_y(0.0);
+                    sky.aim.far = sky.aim.far.clamp(40.0, 160.0);
+                    sky.now = Aim { far: 15.0, ..sky.aim };
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Pointer>, lay: Res<crate::lay::Lay>, keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButton>>, mut pinch: MessageReader<PinchGesture>, time: Res<Time<Real>>, mut camera: Single<(&Camera, &mut Transform), With<Camera3d>>) {
+    let pinched: f32 = pinch.read().map(|p| p.0).sum();
+    if *view != View::Sky {
+        return;
+    }
+    let dt = time.delta_secs().min(0.1);
+    let size = town.city.map().size();
+    let aim = &mut sky.aim;
+    let held = |a, b| pointer.keys && (keys.pressed(a) || keys.pressed(b));
+    let axis = |a: bool, b: bool| a as i32 as f32 - b as i32 as f32;
+    let go = Vec2::new(axis(held(KeyCode::KeyD, KeyCode::ArrowRight), held(KeyCode::KeyA, KeyCode::ArrowLeft)), axis(held(KeyCode::KeyS, KeyCode::ArrowDown), held(KeyCode::KeyW, KeyCode::ArrowUp)));
+    let mut by = go.normalize_or_zero() * aim.far * 0.9 * dt;
+    if pointer.at.is_some() {
+        if mouse.pressed(MouseButton::Right) {
+            aim.yaw -= pointer.by.x * 0.006;
+            aim.pitch += pointer.by.y * 0.005;
+        } else if mouse.pressed(MouseButton::Middle) || lay.grabs() && mouse.pressed(MouseButton::Left) {
+            // The ground stays under the mouse, more or less.
+            by -= pointer.by * aim.far * 0.0011 * Vec2::new(1.0, 1.0 / aim.pitch.sin().max(0.35));
+        }
+    }
+    aim.yaw += axis(held(KeyCode::KeyQ, KeyCode::KeyQ), held(KeyCode::KeyE, KeyCode::KeyE)) * 1.8 * dt;
+    let turn = Quat::from_rotation_y(aim.yaw);
+    aim.focus += turn * Vec3::new(by.x, 0.0, by.y);
+
+    let zoom = (-pointer.scroll * 0.12 - pinched).exp();
+    if zoom != 1.0 {
+        let far = (aim.far * zoom).clamp(NEAREST, size * 1.7);
+        // Towards the place under the mouse.
+        let ray = pointer.at.and_then(|at| camera.0.viewport_to_world(&GlobalTransform::from(*camera.1), at).ok());
+        if let Some(p) = ray.and_then(ground) {
+            let k = 1.0 - far / aim.far;
+            aim.focus += (p - aim.focus).clamp_length_max(aim.far * 1.5) * k;
+        }
+        aim.far = far;
+    }
+    aim.pitch = aim.pitch.clamp(LOWEST, FRAC_PI_2 - 0.02);
+    let edge = size / 2.0;
+    aim.focus = aim.focus.clamp(Vec3::new(-edge, 0.0, -edge), Vec3::new(edge, 0.0, edge));
+
+    let k = 1.0 - (-14.0 * dt).exp();
+    let Sky { aim, now } = &mut *sky;
+    now.focus = now.focus.lerp(aim.focus, k);
+    now.yaw += (aim.yaw - now.yaw) * k;
+    now.pitch += (aim.pitch - now.pitch) * k;
+    now.far += (aim.far - now.far) * k;
+    *camera.1 = now.place();
+}
+
+/// Where a ray meets the ground.
+pub fn ground(ray: Ray3d) -> Option<Vec3> {
+    let d = -ray.origin.y / ray.direction.y;
+    (d.is_finite() && d > 0.0 && d < 4000.0).then(|| ray.origin + *ray.direction * d)
+}
+
+fn sit(mut view: ResMut<View>, yard: Res<Yard>, town: Res<Town>, pointer: Res<Pointer>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+    let View::Seat { car, seat, mut yaw, mut pitch } = *view else { return };
+    // The train may be shorter now.
+    let car = car.min(yard.cars().max(1) - 1);
+    if pointer.at.is_some() && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
+        yaw = (yaw + pointer.by.x * 0.005 + PI).rem_euclid(2.0 * PI) - PI;
+        pitch = (pitch + pointer.by.y * 0.004).clamp(-1.2, 1.2);
+    }
+    let new = View::Seat { car, seat, yaw, pitch };
+    if *view != new {
+        *view = new;
+    }
+    if let Some(at) = train::seat(&yard, &town, car, seat) {
+        // Vehicles look along x, and cameras against z.
+        camera.translation = at.translation;
+        camera.rotation = at.rotation * Quat::from_euler(EulerRot::YXZ, yaw - FRAC_PI_2, pitch - 0.06, 0.0);
+    }
+}

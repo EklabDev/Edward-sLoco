@@ -1,0 +1,56 @@
+# Draws a ring by hand, and joins two pieces with a drawn line.
+wait 2
+key Digit6
+over 60 0
+press
+over 57 20
+over 48 38
+over 34 50
+over 16 57
+over 0 60
+over -20 56
+over -40 44
+over -53 26
+over -60 6
+over -58 -14
+over -48 -34
+over -30 -50
+over -8 -58
+over 14 -58
+over 34 -50
+over 48 -36
+over 57 -18
+wait 0.3
+shot target/play/draw-1-ghost.png
+over 60 -2
+release
+expect pieces 1
+expect open 0
+key KeyT
+wait 4
+expect cars 3
+expect moving
+shot target/play/draw-2-ring.png
+# Two pieces apart from each other, joined by a line from arrow to arrow.
+key Digit1
+over -60 -95
+click
+key KeyN
+over 30 -110
+wait 0.2
+click
+expect pieces 3
+key Digit6
+over -32.2 -95
+press
+over -20 -96
+over -5 -99
+over 10 -106
+over 20 -109
+over 30 -110
+wait 0.3
+shot target/play/draw-3-join.png
+release
+expect pieces 5
+expect open 2
+shot target/play/draw-4-joined.png

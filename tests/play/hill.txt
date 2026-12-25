@@ -1,0 +1,56 @@
+# The example with its hill, chosen from the panel, and pieces taken away.
+wait 2
+shot target/play/hill-0-empty.png
+at 86 176
+click
+wait 0.5
+shot target/play/hill-1.png
+expect pieces 18
+expect open 0
+key KeyT
+wait 4
+at 640 450
+scroll 6
+wait 1
+shot target/play/hill-2-close.png
+# A click on the train is a seat in it, also while it stands still.
+key Space
+wait 4
+train
+click
+expect riding
+wait 0.3
+# Look to the side.
+at 500 400
+press
+at 700 380
+release
+wait 0.3
+shot target/play/hill-2-side.png
+key Escape
+scroll -6
+wait 1.5
+# The view is moved with the mouse.
+at 700 300
+press
+at 640 360
+release
+wait 1
+shot target/play/hill-2-moved.png
+# A piece at the back of the circuit is chosen, and removed.
+over 0 -31.3
+click
+wait 0.3
+shot target/play/hill-3-chosen.png
+key Delete
+expect pieces 17
+expect open 2
+# Refused below the ground, and nothing changes.
+key Digit5
+wait 0.3
+key KeyN
+over 0 0
+wait 0.3
+shot target/play/hill-4-refused.png
+click
+expect pieces 17

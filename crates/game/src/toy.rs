@@ -1,0 +1,119 @@
+//! Meshes put together from simple coloured shapes, in millimetres of track:
+//! x ahead, y to the left, z up.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::math::{DVec2, DVec3};
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+use std::f64::consts::TAU;
+use track::skin::{Part, Skin};
+
+/// A direction of track, in the world.
+pub fn direction(d: DVec3) -> Vec3 {
+    world::to_world(d).normalize_or(Vec3::Y)
+}
+
+fn mesh(at: Vec<Vec3>, normals: Vec<Vec3>, colors: Vec<[f32; 4]>, tris: Vec<u32>) -> Mesh {
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, at)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(tris))
+}
+
+fn linear(c: Color) -> [f32; 4] {
+    c.to_linear().to_f32_array()
+}
+
+/// The mesh of a piece of track, standing where `skin.from` is. Without
+/// `painted`, it is white and takes the colour of its material.
+pub fn track(skin: &Skin, painted: bool) -> Mesh {
+    let color = |p: &Part| {
+        linear(match p {
+            _ if !painted => Color::WHITE,
+            Part::Bed => Color::srgb(0.68, 0.63, 0.56),
+            Part::Rail => Color::srgb(0.42, 0.44, 0.48),
+            Part::Tie => Color::srgb(0.42, 0.28, 0.18),
+            Part::Pillar => Color::srgb(0.8, 0.78, 0.73),
+        })
+    };
+    mesh(
+        skin.at.iter().map(|p| world::to_world(p.as_dvec3())).collect(),
+        skin.normals.iter().map(|n| direction(n.as_dvec3())).collect(),
+        skin.parts.iter().map(color).collect(),
+        skin.tris.iter().flatten().copied().collect(),
+    )
+}
+
+#[derive(Default)]
+pub struct Toy {
+    at: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    colors: Vec<[f32; 4]>,
+    tris: Vec<u32>,
+}
+
+impl Toy {
+    fn face(&mut self, corners: &[DVec3], normal: impl Fn(usize) -> DVec3, color: Color) {
+        let k = self.at.len() as u32;
+        for (i, p) in corners.iter().enumerate() {
+            self.at.push(world::to_world(*p));
+            self.normals.push(direction(normal(i)));
+            self.colors.push(linear(color));
+        }
+        self.tris.extend((1..corners.len() as u32 - 1).flat_map(|i| [k, k + i, k + i + 1]));
+    }
+
+    /// A box between two places along each axis.
+    pub fn block(&mut self, x: [f64; 2], y: [f64; 2], z: [f64; 2], color: Color) -> &mut Self {
+        let mid = DVec3::new(x[0] + x[1], y[0] + y[1], z[0] + z[1]) / 2.0;
+        let half = DVec3::new(x[1] - x[0], y[1] - y[0], z[1] - z[0]) / 2.0;
+        for n in [DVec3::X, DVec3::Y, DVec3::Z].into_iter().flat_map(|n| [n, -n]) {
+            // Two directions that turn into the third one.
+            let a = if n.x != 0.0 { DVec3::Y } else { DVec3::X };
+            let b = n.cross(a);
+            let corners = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(i, j)| mid + half * (n + a * i + b * j));
+            self.face(&corners, |_| n, color);
+        }
+        self
+    }
+
+    /// A rod from one place to another.
+    pub fn rod(&mut self, from: DVec3, to: DVec3, r: f64, color: Color) -> &mut Self {
+        const N: usize = 20;
+        let along = (to - from).normalize();
+        let a = along.any_orthonormal_vector();
+        let b = along.cross(a);
+        let out = |i: usize| {
+            let v = DVec2::from_angle(TAU * i as f64 / N as f64);
+            a * v.x + b * v.y
+        };
+        for i in 0..N {
+            let (p, q) = (out(i), out(i + 1));
+            self.face(&[from + p * r, from + q * r, to + q * r, to + p * r], |k| if k == 0 || k == 3 { p } else { q }, color);
+        }
+        let ring = |at: DVec3| (0..N).map(|i| at + out(i) * r).collect::<Vec<_>>();
+        self.face(&ring(to), |_| along, color);
+        self.face(&ring(from).into_iter().rev().collect::<Vec<_>>(), |_| -along, color);
+        self
+    }
+
+    pub fn mesh(self) -> Mesh {
+        mesh(self.at, self.normals, self.colors, self.tris)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shapes_face_outwards() {
+        let mut t = Toy::default();
+        t.block([10.0, 30.0], [-5.0, 5.0], [0.0, 8.0], Color::WHITE).rod(DVec3::new(0.0, -9.0, 4.0), DVec3::new(0.0, 9.0, 4.0), 4.0, Color::WHITE);
+        for k in t.tris.chunks(3) {
+            let [a, b, c] = [k[0], k[1], k[2]].map(|i| t.at[i as usize]);
+            assert!((b - a).cross(c - a).normalize().dot(t.normals[k[0] as usize]) > 0.9);
+        }
+    }
+}

@@ -1,4 +1,4 @@
-# Tests the game, builds it, and opens it once.
+# Tests the game, builds it, and plays it by script.
 # Every push checks macOS. Windows takes long, so it only runs when started by
 # hand: "Run workflow" in the Actions tab, or `gh workflow run check.yml`.
 name: Check
@@ -35,12 +35,12 @@ jobs:
       - run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
       - run: cargo test --release --locked --workspace
       - run: cargo build --release --locked
-      - name: Open the map and take a picture of it
-        run: ./target/release/trackgame --picture map.png
+      - name: Lay track and ride on it
+        run: for s in tests/play/*.txt; do echo "$s"; ./target/release/trackgame --play "$s" || exit 1; done
       - uses: actions/upload-artifact@v7
         with:
           name: trackgame-${{ runner.os }}
           path: |
             target/release/trackgame
             target/release/trackgame.exe
-            map.png
+            target/play

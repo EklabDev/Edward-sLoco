@@ -11,10 +11,13 @@
 //! go their own ways from there.
 
 pub mod size;
+pub mod skin;
 pub mod ways;
 
 use glam::{DVec2, DVec3};
 use serde::{Deserialize, Serialize};
+/// Fields of a single piece, by name.
+pub type Own = Map<String, Value>;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};

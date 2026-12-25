@@ -1,0 +1,207 @@
+//! Plays the game from a script, with the same mouse and keys that a person
+//! uses. For tests and pictures. One order in a line:
+//!
+//!     over X Z          the mouse to a place on the ground, in metres
+//!     at X Y            the mouse to a place in the window, in points
+//!     train             the mouse to the first vehicle
+//!     press / release   the left button
+//!     click
+//!     key NAME          such as KeyF, Digit1, Enter
+//!     hold NAME SECONDS
+//!     scroll NOTCHES
+//!     wait SECONDS
+//!     shot FILE.png
+//!     expect pieces N | open N | cars N | riding | sky | moving
+//!     # a remark
+
+use crate::Town;
+use crate::camera::View;
+use crate::train::Yard;
+use bevy::ecs::system::SystemParam;
+use bevy::input::keyboard::{Key, KeyboardInput};
+use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
+use bevy::input::{ButtonState, touch::TouchPhase};
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+use std::collections::VecDeque;
+
+#[derive(Clone, Debug, PartialEq)]
+enum Order {
+    Over(f32, f32),
+    At(f32, f32),
+    Train,
+    Button(bool),
+    Key(KeyCode, bool),
+    Scroll(f32),
+    Wait(f32),
+    Shot(String),
+    Expect(String, usize),
+}
+
+#[derive(Clone, Resource)]
+pub struct Script {
+    orders: VecDeque<(usize, Order)>,
+    until: f32,
+    /// A picture is on its way.
+    shooting: bool,
+}
+
+const KEYS: [KeyCode; 27] = {
+    use KeyCode::*;
+    [KeyA, KeyC, KeyD, KeyE, KeyF, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
+};
+
+impl Script {
+    pub fn read(text: &str) -> Result<Self, String> {
+        let mut orders = VecDeque::new();
+        for (i, line) in text.lines().enumerate().map(|(i, l)| (i + 1, l.trim())) {
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let bad = || format!("Line {i} of the script is not understood: {line}");
+            let n = |s: &str| s.parse::<f32>().map_err(|_| bad());
+            let key = |s: &str| KEYS.into_iter().find(|k| format!("{k:?}") == s).ok_or_else(bad);
+            let new = match words[..] {
+                [] => vec![],
+                [w, ..] if w.starts_with('#') => vec![],
+                ["over", x, z] => vec![Order::Over(n(x)?, n(z)?)],
+                ["at", x, y] => vec![Order::At(n(x)?, n(y)?)],
+                ["train"] => vec![Order::Train],
+                ["press"] => vec![Order::Button(true)],
+                ["release"] => vec![Order::Button(false)],
+                ["click"] => vec![Order::Button(true), Order::Button(false)],
+                ["key", k] => vec![Order::Key(key(k)?, true), Order::Key(key(k)?, false)],
+                ["hold", k, s] => vec![Order::Key(key(k)?, true), Order::Wait(n(s)?), Order::Key(key(k)?, false)],
+                ["scroll", s] => vec![Order::Scroll(n(s)?)],
+                ["wait", s] => vec![Order::Wait(n(s)?)],
+                ["shot", file] => vec![Order::Shot(file.into())],
+                ["expect", what @ ("riding" | "sky" | "moving")] => vec![Order::Expect(what.into(), 0)],
+                ["expect", what @ ("pieces" | "open" | "cars"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
+                _ => return Err(bad()),
+            };
+            orders.extend(new.into_iter().map(|o| (i, o)));
+        }
+        Ok(Self { orders, until: 0.0, shooting: false })
+    }
+}
+
+pub struct Play(pub Script);
+
+impl Plugin for Play {
+    fn build(&self, app: &mut App) {
+        app.insert_resource(self.0.clone()).add_systems(First, play);
+    }
+}
+
+#[derive(SystemParam)]
+struct Hands<'w> {
+    moved: MessageWriter<'w, CursorMoved>,
+    button: MessageWriter<'w, MouseButtonInput>,
+    key: MessageWriter<'w, KeyboardInput>,
+    wheel: MessageWriter<'w, MouseWheel>,
+    /// The panels read everything here.
+    all: MessageWriter<'w, WindowEvent>,
+}
+
+impl Hands<'_> {
+    fn point(&mut self, window: Entity, position: Vec2) {
+        let m = CursorMoved { window, position, delta: None };
+        self.all.write(m.clone().into());
+        self.moved.write(m);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>>, frame: Res<bevy::diagnostic::FrameCount>, window: Single<Entity, With<PrimaryWindow>>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut hands: Hands, town: Res<Town>, yard: Res<Yard>, view: Res<View>, mut exit: MessageWriter<AppExit>) {
+    let now = time.elapsed_secs();
+    // A few frames for each order, as for a person.
+    if script.shooting || now < script.until || frame.0 < 10 || !frame.0.is_multiple_of(3) {
+        return;
+    }
+    let window = *window;
+    let Some((line, order)) = script.orders.pop_front() else {
+        exit.write(AppExit::Success);
+        return;
+    };
+    let mut fail = |why: String| {
+        error!("Line {line} of the script: {why}");
+        exit.write(AppExit::error());
+    };
+    match order {
+        Order::Over(..) | Order::Train => {
+            let place = match order {
+                Order::Over(x, z) => Some(Vec3::new(x, 0.0, z)),
+                _ => crate::train::middle(&yard).map(|p| p + Vec3::Y),
+            };
+            match place.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()) {
+                Some(position) => hands.point(window, position),
+                None => fail("that place is not in view".into()),
+            }
+        }
+        Order::At(x, y) => hands.point(window, Vec2::new(x, y)),
+        Order::Button(down) => {
+            let b = MouseButtonInput { button: MouseButton::Left, state: state(down), window };
+            hands.all.write(b.into());
+            hands.button.write(b);
+        }
+        Order::Key(key_code, down) => _ = hands.key.write(KeyboardInput { key_code, logical_key: Key::Dead(None), state: state(down), text: None, repeat: false, window }),
+        Order::Scroll(y) => _ = hands.wheel.write(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y, window, phase: TouchPhase::Moved }),
+        Order::Wait(s) => script.until = now + s,
+        Order::Shot(file) => {
+            script.shooting = true;
+            commands.spawn(Screenshot::primary_window()).observe(move |shot: On<ScreenshotCaptured>, mut script: ResMut<Script>, mut exit: MessageWriter<AppExit>| {
+                script.shooting = false;
+                match save(&shot, &file) {
+                    Ok(()) => info!("Saved {file}"),
+                    Err(e) => {
+                        error!("No picture: {e}.");
+                        exit.write(AppExit::error());
+                    }
+                }
+            });
+        }
+        Order::Expect(what, n) => {
+            let solved = town.city.solved();
+            let is = match what.as_str() {
+                "pieces" => solved.pieces.len(),
+                "open" => solved.open.len(),
+                "cars" => yard.cars(),
+                "riding" => (*view == View::Sky) as usize,
+                "sky" => (*view != View::Sky) as usize,
+                _ => yard.train.as_ref().is_none_or(|t| t.speed() < 1.0) as usize,
+            };
+            if is != n {
+                fail(format!("expected {what} {n}, and it is {is}. News: {:?}", town.news.as_ref().map(|n| &n.text)));
+            }
+        }
+    }
+}
+
+fn state(down: bool) -> ButtonState {
+    if down { ButtonState::Pressed } else { ButtonState::Released }
+}
+
+fn save(shot: &ScreenshotCaptured, file: &str) -> Result<(), String> {
+    let picture = shot.image.clone().try_into_dynamic().map_err(|e| e.to_string())?.into_rgb8();
+    let first = picture.get_pixel(0, 0);
+    if picture.pixels().all(|p| p == first) {
+        return Err("the window is empty".into());
+    }
+    if let Some(dir) = std::path::Path::new(file).parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    picture.save(file).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scripts_are_read() {
+        let s = Script::read("# hello\n\nover 1 -2.5\nclick\nhold KeyW 0.5\nexpect open 0").unwrap();
+        assert_eq!(s.orders.len(), 7);
+        assert_eq!(s.orders[0], (3, Order::Over(1.0, -2.5)));
+        assert!(Script::read("wait 1\njump").err().unwrap().contains("Line 2"));
+        assert!(Script::read("key Nothing").is_err());
+    }
+}

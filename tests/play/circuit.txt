@@ -1,0 +1,51 @@
+# Lays a circuit with mouse and keys, puts a train on it, and rides around.
+wait 2
+key Digit1
+over -20 30
+wait 0.3
+shot target/play/1-first-piece.png
+click
+expect pieces 1
+# Six curves, a straight, and five more curves.
+key Digit2
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+key Digit1
+key Enter
+key Digit2
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+expect pieces 13
+expect open 2
+wait 0.3
+shot target/play/2-almost.png
+# The search finds the missing curve.
+key KeyC
+expect pieces 14
+expect open 0
+key KeyT
+expect cars 3
+wait 3
+expect moving
+shot target/play/3-train.png
+key KeyF
+expect riding
+wait 1
+shot target/play/4-driver.png
+wait 12
+key KeyV
+wait 0.5
+shot target/play/5-coach.png
+expect moving
+expect riding
+key Escape
+wait 1
+expect sky
+shot target/play/6-back.png
