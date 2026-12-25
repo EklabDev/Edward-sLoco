@@ -1,0 +1,9 @@
+[package]
+name = "trackgame"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+world.workspace = true
+bevy.workspace = true

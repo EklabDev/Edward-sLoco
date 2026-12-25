@@ -1,0 +1,46 @@
+# Tests the game, builds it, and opens it once, on Windows and macOS.
+name: Check
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Goes before rust-toolchain.toml, which is for Macs only.
+  RUSTUP_TOOLCHAIN: stable
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-26]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install stable --profile minimal --component clippy
+      - run: cargo clippy --release --locked --workspace --all-targets -- -D warnings
+      - run: cargo test --release --locked --workspace
+      - run: cargo build --release --locked
+      - name: Open the map and take a picture of it
+        run: ./target/release/trackgame --picture map-${{ matrix.os }}.png
+      - uses: actions/upload-artifact@v7
+        with:
+          name: trackgame-${{ matrix.os }}
+          path: |
+            target/release/trackgame
+            target/release/trackgame.exe
+            map-*.png

@@ -1,0 +1,5 @@
+# Native Apple Silicon. On an Intel toolchain the game would run emulated.
+# Elsewhere, set RUSTUP_TOOLCHAIN=stable, which goes before this file.
+[toolchain]
+channel = "stable-aarch64-apple-darwin"
+components = ["clippy"]
