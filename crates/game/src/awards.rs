@@ -28,7 +28,7 @@ pub const ALL: [(&str, &str, &str); 11] = [
     ("CITY", "A real city", "Have 250 buildings in a city"),
     ("LONG", "The long way around", "Have 5 km of rails in a city"),
     ("TRAINS", "Rush hour", "Have 5 trains running at the same time"),
-    ("SHARE", "Come and see", "Share something in the Workshop"),
+    ("SHARE", "Come and see", "Share a city or a blueprint"),
 ];
 
 /// What achievements depend on.
@@ -66,7 +66,7 @@ fn earned(f: &Facts) -> impl Iterator<Item = &'static str> {
 }
 
 #[allow(clippy::too_many_arguments, clippy::type_complexity)]
-fn watch(mut town: ResMut<Town>, yard: Res<Yard>, streets: Res<Streets>, view: Res<View>, clock: Res<Clock>, shop: Res<Shop>, mut settings: ResMut<Settings>, mut asked: MessageReader<Ask>, mut sound: MessageWriter<crate::sound::Done>, mut last: Local<(f32, bool, Option<(u32, u32)>, bool)>, time: Res<Time<Real>>) {
+fn watch(mut town: ResMut<Town>, yard: Res<Yard>, streets: Res<Streets>, view: Res<View>, clock: Res<Clock>, shop: Res<Shop>, mut settings: ResMut<Settings>, mut asked: MessageReader<Ask>, mut sound: MessageWriter<crate::sound::Done>, mut last: Local<(f32, bool, Option<(u32, u32)>, bool)>, mut tell: Local<Vec<&str>>, time: Res<Time<Real>>) {
     let (since, changed, boarded, told) = &mut *last;
     *changed |= asked.read().any(|a| matches!(a, Ask::Rework(..)));
     let now = time.elapsed_secs();
@@ -74,6 +74,12 @@ fn watch(mut town: ResMut<Town>, yard: Res<Yard>, streets: Res<Streets>, view: R
         return;
     }
     *since = now;
+    // What the game says already is read first.
+    if !tell.is_empty() && town.news.as_ref().is_none_or(|n| now - n.since > crate::ui::NEWS) {
+        town.say(&time, format!("Achievement: {}", tell.join(", ")), false);
+        sound.write(crate::sound::Done);
+        tell.clear();
+    }
     // Steam may not know yet what was done without it.
     if !std::mem::replace(told, true) && !crate::DEMO && let Some(s) = &shop.steam && s.is_real() {
         let known: Vec<&str> = settings.won.iter().map(String::as_str).collect();
@@ -113,9 +119,7 @@ fn watch(mut town: ResMut<Town>, yard: Res<Yard>, streets: Res<Streets>, view: R
     }
     // Steam shows them itself.
     if crate::DEMO || shop.steam.as_ref().is_none_or(|s| !s.is_real()) {
-        let titles: Vec<&str> = ALL.iter().filter(|a| new.contains(&a.0)).map(|a| a.1).collect();
-        town.say(&time, format!("Achievement: {}", titles.join(", ")), false);
-        sound.write(crate::sound::Done);
+        tell.extend(ALL.iter().filter(|a| new.contains(&a.0)).map(|a| a.1));
     }
 }
 

@@ -4,9 +4,10 @@ use crate::kit::Kit;
 use crate::lay::Lay;
 use crate::{Ask, Step, Town};
 use bevy::prelude::*;
+use bevy::window::FileDragAndDrop;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use world::{Blueprint, City, Map};
 
 /// Written by itself, and the one from before that.
@@ -16,7 +17,7 @@ const BEFORE: &str = "Autosave before";
 const EVERY: f32 = 5.0;
 
 pub fn plugin(app: &mut App) {
-    app.init_resource::<Settings>().add_systems(Startup, start).add_systems(Last, keep.before(crate::leave)).add_systems(Update, ask.in_set(Step::Change)).add_systems(Last, auto.before(crate::leave));
+    app.init_resource::<Settings>().add_systems(Startup, start).add_systems(PreUpdate, dropped).add_systems(Last, keep.before(crate::leave)).add_systems(Update, ask.in_set(Step::Change)).add_systems(Last, auto.before(crate::leave));
 }
 
 /// The folder for everything the game keeps. A script gets one of its own, so
@@ -133,6 +134,21 @@ impl Folder {
         std::fs::create_dir_all(&to).and_then(|_| std::fs::rename(self.path(shelf, name), free)).map_err(|e| format!("\"{name}\" could not be deleted: {e}"))
     }
 
+    /// Makes a file to give to somebody.
+    fn export(&self, shelf: Shelf, name: &str) -> Result<PathBuf, String> {
+        let to = self.0.join("files");
+        let file = to.join(format!("{name}.json"));
+        std::fs::create_dir_all(&to).and_then(|_| std::fs::copy(self.path(shelf, name), &file)).map_err(|e| format!("No file could be made of \"{name}\": {e}"))?;
+        Ok(file)
+    }
+
+    /// This name, or one like it that is not taken yet.
+    fn free(&self, shelf: Shelf, name: &str) -> String {
+        // With the number, it is still short enough.
+        let short: String = name.chars().take(34).collect();
+        (1..).map(|n| if n == 1 { name.to_string() } else { format!("{} {n}", short.trim_end()) }).find(|n| !self.has(shelf, n)).unwrap()
+    }
+
     pub fn path(&self, shelf: Shelf, name: &str) -> PathBuf {
         self.0.join(shelf.name()).join(format!("{name}.json"))
     }
@@ -187,6 +203,27 @@ pub fn proper(name: &str) -> Result<String, String> {
     Ok(name.into())
 }
 
+/// A file that lands on the window.
+fn dropped(mut files: MessageReader<FileDragAndDrop>, mut ask: MessageWriter<Ask>) {
+    ask.write_batch(files.read().filter_map(|f| if let FileDragAndDrop::DroppedFile { path_buf, .. } = f { Some(Ask::Add(path_buf.clone())) } else { None }));
+}
+
+/// Opens the folder of a file, with the file chosen.
+fn reveal(file: &Path) {
+    #[cfg(target_os = "macos")]
+    let done = std::process::Command::new("open").arg("-R").arg(file).spawn();
+    #[cfg(windows)]
+    let done = {
+        use std::os::windows::process::CommandExt;
+        std::process::Command::new("explorer").raw_arg(format!("/select,\"{}\"", file.display())).spawn()
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let done = std::process::Command::new("xdg-open").args(file.parent()).spawn();
+    if let Err(e) = done {
+        warn!("The folder could not be shown: {e}");
+    }
+}
+
 fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>, mut settings: ResMut<Settings>) {
     let silent = settings.silent;
     *settings = std::fs::read_to_string(folder.0.join("settings.json")).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().sound();
@@ -200,7 +237,7 @@ fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>, mut setting
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder>, mut kit: ResMut<Kit>, mut lay: ResMut<Lay>, mut settings: ResMut<Settings>, time: Res<Time<Real>>) {
+fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder>, mut kit: ResMut<Kit>, mut lay: ResMut<Lay>, mut settings: ResMut<Settings>, mut shop: ResMut<crate::shop::Shop>, time: Res<Time<Real>>) {
     for a in asked.read() {
         match a {
             Ask::Set(s) => *settings = s.clone(),
@@ -224,6 +261,27 @@ fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder
             Ask::Visit(path) => crate::shop::read(path).and_then(|t| City::load(&t)).map(|city| {
                 open(&mut town, &mut lay, city);
                 "Opened. Save it to make it your own.".into()
+            }),
+            Ask::Export(shelf, name) => folder.export(*shelf, name).map(|file| {
+                shop.shared = true;
+                if !settings.silent {
+                    reveal(&file);
+                }
+                format!("The file \"{name}.json\" is ready to send.")
+            }),
+            // Never instead of one of the player's own.
+            Ask::Add(path) => crate::shop::read(path).and_then(|text| {
+                let name = crate::shop::name(path);
+                if let Ok(b) = Blueprint::load(&text) {
+                    let name = folder.free(Shelf::Blueprints, &name);
+                    folder.write(Shelf::Blueprints, &name, &text)?;
+                    kit.keep(&name, b, town.city.track());
+                    return Ok(format!("\"{name}\" is in your toolbox."));
+                }
+                City::load(&text)?;
+                let name = folder.free(Shelf::Cities, &name);
+                folder.write(Shelf::Cities, &name, &text)?;
+                Ok(format!("\"{name}\" is in your cities now."))
             }),
             Ask::Discard(shelf, name) => folder.discard(*shelf, name).map(|_| {
                 if *shelf == Shelf::Blueprints {
@@ -322,6 +380,22 @@ mod tests {
         let s = read(r#"{"volume": 7, "scale": 0.0, "shadows": 99, "turn": -3, "new": 1}"#);
         assert_eq!((s.volume, s.scale, s.shadows, s.turn), (1.0, SCALES[0], 2, 0.2));
         assert!(!read(r#"{"open": true}"#).open);
+    }
+
+    #[test]
+    fn a_file_goes_out_and_comes_back_beside_the_first() {
+        let f = Folder(std::env::temp_dir().join(format!("trackgame-files-{}", std::process::id())));
+        let long = "x".repeat(40);
+        for name in ["Town", &long] {
+            f.write(Shelf::Cities, name, "a").unwrap();
+            let file = f.export(Shelf::Cities, name).unwrap();
+            assert_eq!(std::fs::read_to_string(file).unwrap(), "a");
+            let next = f.free(Shelf::Cities, name);
+            assert!(next.ends_with(" 2") && proper(&next).is_ok(), "{next}");
+        }
+        assert_eq!(f.free(Shelf::Blueprints, "Town"), "Town");
+        assert!(f.export(Shelf::Cities, "Nothing").is_err());
+        std::fs::remove_dir_all(&f.0).unwrap();
     }
 
     #[test]

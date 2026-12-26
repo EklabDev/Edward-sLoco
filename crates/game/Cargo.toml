@@ -6,7 +6,9 @@ publish.workspace = true
 
 [features]
 # Steam itself. Without it, the game plays the same, and cannot share.
-steam = ["steam/real"]
+steam = ["steam/real", "packed"]
+# As players get it, and not from a terminal.
+packed = []
 # Less room, for trying the game.
 demo = []
 

@@ -24,8 +24,9 @@ expect pieces 18
 on Yes
 click
 wait 1.5
+expect said "City 1" is shared in the Workshop
+wait 5.5
 expect said Achievement: Come and see
-wait 4
 on Cities
 click
 wait 0.3

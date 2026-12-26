@@ -154,7 +154,9 @@ Decide after stage 1 whether laying track and riding it is fun. It is the heart 
 
 **Stage 7:** settings, controller, achievements, sharing, deleting and the demo are played by `tests/play/settings.txt`, `pad.txt` and `share.txt`, with a folder in place of Steam and controller buttons that the script presses. The packed Mac app plays them too. The demo has room for 120 pieces of track and 40 buildings and trees, on the small map. Cloud needs no code, only settings on Steam's site.
 
-What is left needs you:
+**Store-free version, decided 2026-12-26:** publishing on Steam waits. First the game goes to a few people as a plain download, made by `tools/pack.sh plain`, for example through itch.io. Cities and blueprints are passed on as files (`tests/play/files.txt`). Epic can come later as a second store: it would need its own achievements, and the files already replace the Workshop there.
+
+What is left for Steam needs you:
 
 | What | Why |
 |---|---|

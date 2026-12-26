@@ -30,6 +30,14 @@ GitHub checks macOS on every push. The Windows check is slow and only runs when 
 gh workflow run check.yml
 ```
 
+## To give to others
+
+```bash
+tools/pack.sh plain
+```
+
+makes `target/pack/plain-mac/TrackGame-mac.zip`, which needs no store. It is for the kind of Mac that Rust is set up for; `rustup target add x86_64-apple-darwin` adds Intel Macs. Without a certificate from Apple, another Mac refuses it at first: open it once, then System Settings, Privacy & Security, "Open Anyway". For Windows, start `gh workflow run package.yml` and take `plain-windows` from the finished run.
+
 ## For Steam
 
 ```bash
@@ -37,7 +45,7 @@ tools/pack.sh         # the full game as an app, in target/pack/mac
 tools/pack.sh demo    # the demo, in target/pack/demo-mac
 ```
 
-The Windows folder comes from GitHub, when you start it: `gh workflow run package.yml`. What has to be entered on Steam's site, and how to upload, is in [tools/steam/README.md](tools/steam/README.md). `cargo run` is without Steam, and `cargo run --features steam` with it. Everything but sharing works without Steam too.
+The same workflow makes the Windows folders for Steam. What has to be entered on Steam's site, and how to upload, is in [tools/steam/README.md](tools/steam/README.md). `cargo run` is without Steam, and `cargo run --features steam` with it. Everything but sharing works without Steam too.
 
 ## Controls
 
@@ -68,6 +76,7 @@ The Windows folder comes from GitHub, when you start it: `gh workflow run packag
 | Train | T puts it on the track or away, Space stops it. There can be one on every separate track |
 | Time of day | The slider in the toolbox. With "Passes", time goes on by itself |
 | Settings | In the toolbox: full screen, shadows, size of the panels, sound, mouse, and your achievements. M turns the sound off and on |
+| Give to somebody | Cities, then File beside a saved city or a blueprint, and send the file that is shown. To add one that you got, drop it onto the game |
 | Share | With Steam: Cities, then Share beside a saved city or a blueprint. What you subscribed to in the Workshop is in the same list, and in the toolbox |
 | Delete | Cities, then Delete. The file goes into the folder `deleted`, so it is not lost |
 | Ride | Click the train or a car, or F. Drag to look around, V for the next seat or car, Esc to get out |

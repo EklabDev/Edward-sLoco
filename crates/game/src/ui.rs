@@ -26,7 +26,7 @@ pub fn plugin(app: &mut App) {
 }
 
 /// How long news is shown, in seconds.
-const NEWS: f32 = 5.0;
+pub const NEWS: f32 = 5.0;
 
 /// Where buttons are, for scripts that play the game.
 #[derive(Resource, Default)]
@@ -46,6 +46,8 @@ struct Memory {
     cities: bool,
     list: Vec<String>,
     prints: Vec<String>,
+    /// When they were read.
+    listed: f64,
     name: String,
     print: String,
     /// Something that would lose or replace a city, until it is confirmed.
@@ -258,6 +260,13 @@ fn sure(ctx: &egui::Context, memory: &mut Memory, hand: &mut Hand) {
 }
 
 fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand) {
+    // One may have been added or deleted since.
+    let now = ctx.input(|i| i.time);
+    if now - memory.listed > 0.5 {
+        memory.listed = now;
+        memory.list = seen.folder.list(Shelf::Cities);
+        memory.prints = seen.folder.list(Shelf::Blueprints);
+    }
     let town = &seen.town;
     let changed = town.city.revision() != town.saved;
     let mut open = true;
@@ -310,10 +319,13 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
         egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).clamp(120.0, 320.0)).show(ui, |ui| {
             for name in &memory.list {
                 ui.horizontal(|ui| {
-                    let r = ui.add_sized([if shares { 160.0 } else { 210.0 }, 22.0], egui::Button::new(name).truncate());
+                    let r = ui.add_sized([if shares { 130.0 } else { 170.0 }, 22.0], egui::Button::new(name).truncate());
                     hand.mark(&format!("Open {name}"), &r);
                     if r.clicked() {
                         leave(hand, Ask::Load(name.clone()), &mut memory.cities);
+                    }
+                    if proper(name).is_ok() && file(ui, name, *name != town.name || !changed, hand) {
+                        hand.asked.push(Ask::Export(Shelf::Cities, name.clone()));
                     }
                     if shares && proper(name).is_ok() {
                         let r = ui.add_enabled(*name == town.name && !changed, egui::Button::new("Share")).on_hover_text("Into the Steam Workshop").on_disabled_hover_text("Open it first, and save what you changed: its picture is what you see now");
@@ -339,7 +351,10 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
                 egui::CollapsingHeader::new("My blueprints").show(ui, |ui| {
                     for name in prints {
                         ui.horizontal(|ui| {
-                            ui.add_sized([if shares { 145.0 } else { 195.0 }, 22.0], egui::Label::new(name).truncate());
+                            ui.add_sized([if shares { 115.0 } else { 155.0 }, 22.0], egui::Label::new(name).truncate());
+                            if file(ui, name, true, hand) {
+                                hand.asked.push(Ask::Export(Shelf::Blueprints, name.clone()));
+                            }
                             if shares && ui.button("Share").on_hover_text("Into the Steam Workshop").clicked() {
                                 sure = Some(share(Shelf::Blueprints, name));
                             }
@@ -351,6 +366,7 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
                 });
             }
         });
+        ui.label(RichText::new("To add a city or a blueprint from somebody, drop its file onto the game.").weak());
         if sure.is_some() {
             memory.sure = sure;
         }
@@ -365,6 +381,12 @@ fn free(what: &str, taken: impl Fn(&str) -> bool) -> String {
 
 fn share(shelf: Shelf, name: &str) -> (String, Ask) {
     (format!("Share \"{name}\" in the Steam Workshop? Everybody can see it there. Its picture is what you see now, without the panels."), Ask::Share(shelf, name.into()))
+}
+
+fn file(ui: &mut egui::Ui, name: &str, can: bool, hand: &mut Hand) -> bool {
+    let r = ui.add_enabled(can, egui::Button::new("File")).on_hover_text("Makes a file that you can send to somebody").on_disabled_hover_text("Save it first");
+    hand.mark(&format!("File {name}"), &r);
+    r.clicked()
 }
 
 fn discard(ui: &mut egui::Ui, name: &str, hand: &mut Hand) -> bool {
@@ -540,8 +562,7 @@ fn toolbox(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, lay: &mut Lay,
         ui.horizontal(|ui| {
             if hand.button(ui, true, "Cities", "Save, open, or begin a new one") {
                 memory.cities = !memory.cities;
-                memory.list = seen.folder.list(Shelf::Cities);
-                memory.prints = seen.folder.list(Shelf::Blueprints);
+                memory.listed = f64::MIN;
                 memory.name.clone_from(&town.name);
             }
             if hand.button(ui, true, "Settings", "Picture, sound and controls") {

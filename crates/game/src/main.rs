@@ -1,7 +1,7 @@
 //! The game: what is seen, heard and clicked.
 
-// From Steam, Windows would open a black window beside the game.
-#![cfg_attr(feature = "steam", windows_subsystem = "windows")]
+// Without this, Windows would open a black window beside the game.
+#![cfg_attr(feature = "packed", windows_subsystem = "windows")]
 
 mod awards;
 mod camera;
@@ -104,6 +104,9 @@ pub enum Ask {
     Visit(std::path::PathBuf),
     /// Puts a file where it is out of the way.
     Discard(files::Shelf, String),
+    /// Makes a file of it to give to somebody, and takes one from somebody.
+    Export(files::Shelf, String),
+    Add(std::path::PathBuf),
     /// Into the Workshop, for everybody.
     Share(files::Shelf, String),
     /// An empty city, so many metres wide.

@@ -1,0 +1,56 @@
+# A city goes out as a file and comes back beside the first one. So does a
+# blueprint. Files of something else are refused.
+wait 1
+on Lay an example circuit
+click
+wait 0.3
+cmd KeyA
+wait 0.3
+on Keep
+click
+wait 0.3
+key Escape
+on Cities
+click
+wait 0.3
+on Save
+click
+wait 0.3
+expect said Saved "City 1"
+mark
+on Cities
+click
+wait 0.8
+on File City 1
+click
+wait 0.3
+expect said The file "City 1.json" is ready
+wait 6.5
+expect said Achievement: Come and see
+drop files/City 1.json
+wait 0.3
+expect said "City 1 2" is in your cities
+wait 0.7
+shot target/play/files-1.png
+on Small
+click
+wait 0.5
+expect pieces 0
+on Cities
+click
+wait 0.8
+on Open City 1 2
+click
+wait 0.5
+expect pieces 18
+expect same
+drop blueprints/Blueprint 1.json
+wait 0.3
+expect said "Blueprint 1 2" is in your toolbox
+drop README.md
+wait 0.3
+expect said This file is damaged
+drop nowhere.json
+wait 0.3
+expect said No such file
+expect pieces 18

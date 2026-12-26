@@ -30,6 +30,7 @@
 //!     hour H            the time of day
 //!     mark              remembers the city for `same` and `changed`
 //!     open FILE.json    a city from anywhere
+//!     drop FILE         a file onto the window, also one from the game's own folder
 //!     clock             begins to measure frames, as fast as they can be
 //!     clock WORDS       tells how long they took since then
 //!     # a remark
@@ -57,6 +58,7 @@ enum Order {
     Hour(f32),
     Mark,
     Open(String),
+    Drop(String),
     Clock(Option<String>),
     Land(f32, f32, f32),
     Said(String),
@@ -126,6 +128,7 @@ impl Script {
                 ["up", k] => vec![Order::Key(key(k)?, false)],
                 ["type", ..] => vec![Order::Type(line[5..].into())],
                 ["on", ..] => vec![Order::On(line[3..].into())],
+                ["drop", ..] => vec![Order::Drop(line[5..].into())],
                 ["open", file] => vec![Order::Open(file.into())],
                 ["inside", x, y, z] => vec![Order::Inside(Vec3::new(n(x)?, n(y)?, n(z)?))],
                 ["window", w, h] => vec![Order::Window(n(w)?, n(h)?)],
@@ -168,6 +171,8 @@ struct Hands<'w> {
     pads: MessageWriter<'w, RawGamepadEvent>,
     plug: MessageWriter<'w, GamepadConnectionEvent>,
     key: MessageWriter<'w, KeyboardInput>,
+    files: MessageWriter<'w, bevy::window::FileDragAndDrop>,
+    folder: Res<'w, crate::files::Folder>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -233,6 +238,10 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                     hands.key.write(k);
                 }
             }
+        }
+        Order::Drop(file) => {
+            let own = hands.folder.0.join(&file);
+            hands.files.write(bevy::window::FileDragAndDrop::DroppedFile { window, path_buf: if own.exists() { own } else { file.into() } });
         }
         Order::Open(file) => match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| world::City::load(&t)) {
             Ok(c) => town.city.become_city(c),

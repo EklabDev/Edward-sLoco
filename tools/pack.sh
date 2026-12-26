@@ -1,8 +1,9 @@
 #!/bin/zsh
-# Makes the game as it goes to Steam, on a Mac:
+# Makes the game as players get it, on a Mac:
 #
-#   tools/pack.sh          the full game, in target/pack/mac
-#   tools/pack.sh demo     the demo, in target/pack/demo-mac
+#   tools/pack.sh plain    without any store, and a zip of it, in target/pack/plain-mac
+#   tools/pack.sh          for Steam, in target/pack/mac
+#   tools/pack.sh demo     the demo for Steam, in target/pack/demo-mac
 #
 # To sign it with your own certificate, which other Macs ask for, give its name:
 #
@@ -13,9 +14,11 @@
 #
 #   SIGN="..." NOTARY=profile tools/pack.sh
 set -e
+[[ -z $1 || $1 == plain || $1 == demo ]] || { echo "There is no \"$1\", only plain and demo."; exit 1; }
 cd ${0:A:h}/..
 features=steam; name=TrackGame; id=dev.eklab.trackgame; to=target/pack/mac
 if [[ $1 == demo ]]; then features=steam,demo; name="TrackGame Demo"; id=$id.demo; to=target/pack/demo-mac; fi
+if [[ $1 == plain ]]; then features=packed; to=target/pack/plain-mac; fi
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 export MACOSX_DEPLOYMENT_TARGET=12.0
 
@@ -26,7 +29,7 @@ for t in aarch64-apple-darwin x86_64-apple-darwin; do
   cargo build --release --locked -p trackgame --features $features --target $t --target-dir target/steam
   programs+=target/steam/$t/release/trackgame
   # Where Cargo puts it depends on its version.
-  library=$(find target/steam/$t/release/build -name libsteam_api.dylib | head -1)
+  [[ $1 == plain ]] || library=$(find target/steam/$t/release/build -name libsteam_api.dylib | head -1)
 done
 
 app="$to/$name.app"
@@ -34,7 +37,7 @@ rm -rf $to
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 lipo -create $programs -output "$app/Contents/MacOS/trackgame"
 strip -x "$app/Contents/MacOS/trackgame"
-cp $library "$app/Contents/MacOS/"
+[[ -n $library ]] && cp $library "$app/Contents/MacOS/"
 icons=$(mktemp -d)/icon.iconset; mkdir -p $icons
 for s in 16 32 128 256 512; do
   sips -z $s $s tools/icon.png --out $icons/icon_${s}x$s.png > /dev/null
@@ -62,8 +65,11 @@ END
 # the file.
 sign=(codesign --force --options runtime --sign ${SIGN:--})
 [[ -n $SIGN ]] && sign+=--timestamp
-$sign "$app/Contents/MacOS/libsteam_api.dylib"
-$sign --entitlements tools/steam/rights.plist "$app"
+if [[ -n $library ]]; then
+  $sign "$app/Contents/MacOS/libsteam_api.dylib"
+  sign+=(--entitlements tools/steam/rights.plist)
+fi
+$sign "$app"
 codesign --verify --deep --strict "$app"
 if [[ -n $NOTARY ]]; then
   ditto -c -k --keepParent "$app" $to/check.zip
@@ -71,4 +77,5 @@ if [[ -n $NOTARY ]]; then
   xcrun stapler staple "$app"
   rm $to/check.zip
 fi
+[[ $1 == plain ]] && ditto -c -k --keepParent "$app" $to/TrackGame-mac.zip
 echo "$app, for $(lipo -archs "$app/Contents/MacOS/trackgame")"

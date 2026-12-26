@@ -147,7 +147,7 @@ fn files(dir: &Path) -> Vec<PathBuf> {
 }
 
 /// The names come from others too.
-fn name(p: &Path) -> String {
+pub fn name(p: &Path) -> String {
     p.file_stem().and_then(|n| proper(&n.to_string_lossy()).ok()).unwrap_or_else(|| "No name".into())
 }
 

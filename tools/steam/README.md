@@ -18,7 +18,7 @@ Stats & Achievements, then Achievements. The names must be exactly these. Each o
 | `CITY` | A real city | Have 250 buildings in a city |
 | `LONG` | The long way around | Have 5 km of rails in a city |
 | `TRAINS` | Rush hour | Have 5 trains running at the same time |
-| `SHARE` | Come and see | Share something in the Workshop |
+| `SHARE` | Come and see | Share a city or a blueprint |
 
 ## Cloud
 

@@ -1,5 +1,5 @@
-# Makes the folder that goes to Steam for Windows, with the full game and the
-# demo. Only when started by hand: "Run workflow" in the Actions tab, or
+# Makes the game for Windows: "plain" without any store, "windows" and
+# "demo-windows" for Steam. Only when started by hand: "Run workflow" in the Actions tab, or
 # `gh workflow run package.yml`. `tools/pack.sh` does the same on a Mac.
 name: Package
 
@@ -21,6 +21,7 @@ jobs:
     strategy:
       matrix:
         include:
+          - { name: plain-windows, features: packed }
           - { name: windows, features: steam }
           - { name: demo-windows, features: "steam,demo" }
     steps:
@@ -33,7 +34,7 @@ jobs:
       - run: |
           mkdir pack
           cp target/release/trackgame.exe pack/TrackGame.exe
-          cp "$(find target/release/build -name steam_api64.dll | head -1)" pack/
+          if [[ "${{ matrix.features }}" == steam* ]]; then cp "$(find target/release/build -name steam_api64.dll | head -1)" pack/; fi
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
