@@ -1,6 +1,6 @@
 # TrackGame
 
-A 3D sandbox where you shape land, lay track and road, build a town, and ride through it. See [PLAN.md](PLAN.md) for the plan and its stages. Stages 1 to 4 are done: shape land and water, build track and roads with a toolbox and a track editor, copy, paste, undo, save, and ride through it in a train or a car.
+A 3D sandbox where you shape land, lay track and road, build a town, and ride through it. See [PLAN.md](PLAN.md) for the plan and its stages. Stages 1 to 5 are done: shape land and water, build track and roads with a toolbox and a track editor, put up houses and change them part by part, copy, paste, undo, save, and ride through it in a train or a car.
 
 ## Build and test
 
@@ -13,7 +13,7 @@ cargo run -- --play tests/play/circuit.txt
 
 The last one plays the game by itself, with the mouse and keys of a script, and fails if something is not as expected. Its pictures go to `target/play`. The orders are listed at the top of `crates/game/src/play.rs`. A script never touches your own cities.
 
-To measure changes of a city with 2,000 pieces, hills, rivers and 200 cars without graphics, and then frames in it (the first one also makes the city):
+To measure changes of a city with 2,000 pieces, hills, rivers, 200 cars and 1,000 buildings without graphics, and then frames in it (the first one also makes the city):
 
 ```bash
 cargo run --release -p world --example speed -- target/large.json
@@ -46,7 +46,9 @@ gh workflow run check.yml
 | Roads | Roads in the toolbox, or Draw and then "a road". In the track editor: one or two lanes each way, the pavement and the colours. Cars turn back where a road ends |
 | Level crossings | They appear by themselves where a road crosses rails at the same height. Trains and roads never join |
 | Cars | The slider at the bottom of the toolbox. They find their own way, drive on the right, and wait for each other and for trains |
-| Blueprints | Choose pieces, give them a name in the track editor and click Keep |
+| Buildings, trees, lamps | In the toolbox, below the track. Beside a road, houses turn to it and stand wall to wall, and lamps and benches go onto the pavement. Hold Alt to put them exactly where the mouse is |
+| Change a building | Choose it and press B, or click "Change this building". Pick a part and click or drag on the grid. [ and ] change the storey, R turns stairs and gable roofs, Esc when done. "Empty floor" in the toolbox is a building to start from nothing |
+| Blueprints | Choose anything, give it a name and click Keep. Also in the building editor |
 | Junctions | X sets the chosen one, and while riding the next one ahead |
 | Save and open | Cities, in the toolbox. The game also saves by itself, as Autosave |
 | Go on somewhere else | Click a green arrow, or N for new track |

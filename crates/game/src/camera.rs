@@ -89,6 +89,12 @@ fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sk
                     (*yaw, *pitch) = (0.0, 0.0);
                 }
             }
+            // Near enough to work on it.
+            Ask::Open(id) => if let Some(t) = town.city.things().get(id) {
+                let [a, b] = t.around();
+                sky.aim.focus = world::to_world(t.place((a + b).with_z(0.0) / 2.0));
+                sky.aim.far = (a.distance(b) as f32 * 2.6).clamp(22.0, 140.0);
+            },
             Ask::Leave if *view != View::Sky => {
                 let car = if let View::Auto { id, .. } = *view { cars.pose(id).map(|c| world::to_world(c.1.at)) } else { train::middle(&yard) };
                 *view = View::Sky;

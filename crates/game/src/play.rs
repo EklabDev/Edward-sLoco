@@ -11,11 +11,15 @@
 //!     down NAME / up NAME
 //!     hold NAME SECONDS
 //!     type WORDS
-//!     on BUTTON         the mouse to a button with this name
+//!     on BUTTON         the mouse to a button with this name, scrolled into view
+//!     inside X Y Z      the mouse to a place in the open building, in its metres
+//!     window W H        another size for the window
 //!     scroll NOTCHES
 //!     wait SECONDS
 //!     shot FILE.png
 //!     expect land X Z METRES   how high it is, more or less
+//!     expect things N | parts N | looks N    buildings and trees, parts of the open
+//!                       building, and buildings that do not look the same
 //!     expect pieces N | open N | mouths N | cars N | chosen N | way N | same | changed | riding | sky | moving
 //!     mark              remembers the city for `same` and `changed`
 //!     open FILE.json    a city from anywhere
@@ -40,6 +44,8 @@ enum Order {
     Over(f32, f32),
     At(f32, f32),
     On(String),
+    Inside(Vec3),
+    Window(f32, f32),
     Type(String),
     Mark,
     Open(String),
@@ -62,14 +68,16 @@ pub struct Script {
     until: f32,
     /// A picture is on its way.
     shooting: bool,
+    /// How often it looked for a button.
+    tries: u32,
     mark: String,
     /// How long each frame took, in milliseconds.
     frames: Option<Vec<f32>>,
 }
 
-const KEYS: [KeyCode; 37] = {
+const KEYS: [KeyCode; 38] = {
     use KeyCode::*;
-    [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
+    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
 };
 
 impl Script {
@@ -97,6 +105,8 @@ impl Script {
                 ["type", ..] => vec![Order::Type(line[5..].into())],
                 ["on", ..] => vec![Order::On(line[3..].into())],
                 ["open", file] => vec![Order::Open(file.into())],
+                ["inside", x, y, z] => vec![Order::Inside(Vec3::new(n(x)?, n(y)?, n(z)?))],
+                ["window", w, h] => vec![Order::Window(n(w)?, n(h)?)],
                 ["clock"] => vec![Order::Clock(None)],
                 ["clock", ..] => vec![Order::Clock(Some(line[6..].into()))],
                 ["mark"] => vec![Order::Mark],
@@ -106,12 +116,12 @@ impl Script {
                 ["shot", file] => vec![Order::Shot(file.into())],
                 ["expect", "land", x, z, h] => vec![Order::Land(n(x)?, n(z)?, n(h)?)],
                 ["expect", what @ ("riding" | "driving" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
-                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
+                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "things" | "parts" | "looks"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
                 _ => return Err(bad()),
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
         }
-        Ok(Self { orders, until: 0.0, shooting: false, mark: String::new(), frames: None })
+        Ok(Self { orders, until: 0.0, shooting: false, tries: 0, mark: String::new(), frames: None })
     }
 }
 
@@ -128,7 +138,7 @@ impl Plugin for Play {
 #[derive(SystemParam)]
 struct Hands<'w> {
     lay: Res<'w, crate::lay::Lay>,
-    marks: Res<'w, crate::ui::Marks>,
+    marks: ResMut<'w, crate::ui::Marks>,
     moved: MessageWriter<'w, CursorMoved>,
     button: MessageWriter<'w, MouseButtonInput>,
     key: MessageWriter<'w, KeyboardInput>,
@@ -161,6 +171,9 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
         exit.write(AppExit::Success);
         return;
     };
+    if !matches!(order, Order::On(_)) {
+        (script.tries, hands.marks.wanted) = (0, None);
+    }
     let mut fail = |why: String| {
         error!("Line {line} of the script: {why}");
         exit.write(AppExit::error());
@@ -173,15 +186,29 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 _ => crate::train::middle(&yard).map(|p| p + Vec3::Y),
             };
             match place.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()) {
-                Some(position) => hands.point(window, position),
-                None => fail("that place is not in view".into()),
+                Some(p) if p.cmpge(Vec2::ZERO).all() && p.cmplt(look.size()).all() => hands.point(window, p),
+                _ => fail("that place is not in view".into()),
             }
         }
         Order::At(x, y) => hands.point(window, Vec2::new(x, y)),
-        Order::On(name) => match hands.marks.0.get(&name).copied() {
+        Order::On(name) => match hands.marks.at.get(&name).copied() {
             Some(p) => hands.point(window, p),
+            // It may be scrolled out of sight, or not be there yet.
+            None if script.tries < 30 => {
+                script.tries += 1;
+                hands.marks.wanted = Some(name.clone());
+                script.orders.push_front((line, Order::On(name)));
+            }
             None => fail(format!("there is no button \"{name}\"")),
         },
+        Order::Inside(p) => {
+            let at = crate::site::open(&town, &hands.lay).map(|(t, _)| crate::house::stand(&town.city, t).transform_point(world::to_world(p.as_dvec3() / world::SCALE)));
+            match at.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()) {
+                Some(position) => hands.point(window, position),
+                None => fail("no building is open, or that place is not in view".into()),
+            }
+        }
+        Order::Window(w, h) => look.resolution.set(w, h),
         Order::Type(words) => {
             for c in words.chars() {
                 let text: String = c.into();
@@ -240,6 +267,9 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
             let solved = town.city.solved();
             let is = match what.as_str() {
                 "pieces" => solved.pieces.len(),
+                "things" => town.city.things().len(),
+                "parts" => crate::site::open(&town, &hands.lay).map_or(0, |o| o.1.parts().len()),
+                "looks" => town.city.things().values().filter_map(|t| if let world::What::House(d) = &t.what { Some(d) } else { None }).collect::<std::collections::HashSet<_>>().len(),
                 "open" => solved.open.len(),
                 "mouths" => town.city.ground().mouths(),
                 "cars" => yard.cars(),

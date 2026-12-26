@@ -8,7 +8,8 @@ use glam::{DVec3, Vec2};
 use std::sync::Arc;
 use std::time::Instant;
 use track::{Kind, Len, Own};
-use world::{City, Command, Laid, Dab, Map, On, Put, Stock, Way};
+use world::build::ready;
+use world::{Blueprint, Prop, Thing, What, City, Command, Laid, Dab, Map, On, Put, Stock, Way};
 
 fn time<T>(what: &str, mut f: impl FnMut() -> T) -> T {
     let mut all = vec![];
@@ -60,6 +61,19 @@ fn main() {
     };
     many.apply(Command::Lay((0..4).flat_map(|x| (0..20).flat_map(move |y| block(x, y))).collect())).unwrap();
     many.apply(Command::Cars(200)).unwrap();
+    // A thousand buildings between its roads, and trees everywhere.
+    let small: Vec<Arc<_>> = ready().into_iter().flatten().filter(|d| d.around()[1].x - d.around()[0].x < 9.0).map(Arc::new).collect();
+    let mut things = vec![];
+    let mut put = |what, at, yaw| things.push(Thing { id: 0, what, at, yaw });
+    for i in 0..1000 {
+        let (block, k) = (i / 13, i % 13);
+        let mid = DVec3::new(8820.0 + (block % 4) as f64 * 640.0, (block / 4) as f64 * 640.0 - 6080.0, 0.0);
+        put(What::House(small[i * 7 % small.len()].clone()), mid + DVec3::new((k % 4) as f64 * 115.0 - 172.0, (k / 4) as f64 * 125.0 - 185.0, 0.0), if k < 4 { 0.0 } else { 180.0 });
+    }
+    for i in 0..1000 {
+        put(What::Prop(Prop::ALL[i % 4]), DVec3::new(dice(-11000.0, 11000.0) as f64, dice(-11000.0, 11000.0) as f64, 0.0), 0.0);
+    }
+    many.apply(Command::Place(Arc::new(Blueprint { things, ..Default::default() }), Put::Ground(DVec3::ZERO, 0.0))).unwrap();
     if let Some(file) = std::env::args().nth(1) {
         let piece = many.track().pieces[0].id;
         many.apply(Command::Train(Some(Stock { piece, cars: 6, speed: 140.0 }))).unwrap();
@@ -74,7 +88,7 @@ fn main() {
     one.apply(Command::Lay(kinds.enumerate().map(|(i, k)| Laid::new(k, Own::new(), if i == 0 { first } else { On::Last })).collect())).unwrap();
 
     for (name, mut c) in [("Many networks", many), ("One network", one)] {
-        println!("{name}: {} pieces", c.track().pieces.len());
+        println!("{name}: {} pieces, {} buildings and trees", c.track().pieces.len(), c.things().len());
         let id = c.track().pieces[c.track().pieces.len() / 2 + 10].id;
         let end = c.solved().open.last().copied();
         let mut n = 1.0;
@@ -93,6 +107,7 @@ fn main() {
             k += 7.0;
             c.apply(Command::Dab(Dab { at: Vec2::new(k, k), radius: 120.0, way: Way::Raise(0.2) })).unwrap()
         });
+        time("how high everything stands", || c.things().values().map(|t| c.foot(t)).sum::<f32>());
         let to = end.map_or(On::Ground(DVec3::ZERO, 0.0), On::End);
         time("look at a new piece", || c.preview(&[Laid::new(Kind::Curve { left: true, rise: 0.0 }, Own::new(), to)]).0.len());
         time("warnings and pillars (aside)", || c.survey()());

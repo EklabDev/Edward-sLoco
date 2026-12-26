@@ -6,6 +6,6 @@ publish.workspace = true
 
 [dependencies]
 glam.workspace = true
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 track.workspace = true

@@ -1,0 +1,180 @@
+# A ready-made house is changed, kept, and a street of them is built. Trees and
+# lamps beside it, and all of it saved and opened again.
+wait 2
+on Road
+click
+over -40 0
+click
+key Enter
+key Enter
+key Enter
+expect pieces 4
+key Escape
+# Out of the toolbox, away from the road.
+on House
+press
+over 0 45
+wait 0.3
+shot target/play/houses-1-carried.png
+release
+key Escape
+expect things 1
+over 0 45
+click
+expect chosen 1
+wait 0.2
+shot target/play/houses-2-chosen.png
+# Opened, and changed: another door, no roof, one more storey with its roof.
+on Change this building
+click
+wait 1.5
+shot target/play/houses-3-open.png
+mark
+on Colour Pink
+click
+on Trim Teal
+click
+on Up
+click
+on Room
+click
+inside -3 -3 6
+press
+inside 3 3 6
+wait 0.2
+shot target/play/houses-4-room.png
+release
+expect changed
+cmd KeyZ
+expect same
+down ShiftLeft
+cmd KeyZ
+up ShiftLeft
+expect changed
+on Part Window
+click
+inside -1 -4 7.5
+click
+inside 1 -4 7.5
+click
+on Part Roof
+click
+inside -3 -3 9
+press
+inside 3 3 9
+release
+on Down
+click
+on Down
+click
+on Part Garage door
+click
+inside 1 -4 1.5
+click
+wait 0.3
+shot target/play/houses-5-ground.png
+on Up
+click
+on Up
+click
+wait 0.5
+shot target/play/houses-6-done.png
+on Blueprint
+click
+type Tall house
+wait 0.2
+on Keep
+click
+wait 0.3
+key Escape
+expect things 1
+expect chosen 1
+expect looks 1
+scroll -14
+wait 1.5
+# A street of them, on both sides. They turn to the road by themselves.
+on Tall house
+click
+over -40 14
+click
+over -31 14
+click
+over -22 14
+click
+over -13 14
+click
+over -36 -14
+click
+over -26 -14
+click
+over -16 -14
+wait 0.3
+shot target/play/houses-7-street.png
+click
+expect things 8
+expect looks 2
+on Street lamp
+click
+over -36 6
+click
+over -20 6
+click
+on Oak
+click
+over 10 14
+click
+over 16 18
+click
+over 12 -14
+click
+expect things 13
+key Escape
+over -20 3
+scroll 6
+wait 2
+shot target/play/houses-8-near.png
+# All that look the same change together.
+over -13 10
+click
+key KeyB
+wait 1.5
+mark
+on Change all
+click
+on Paint
+click
+on Colour Green
+click
+inside 2 -2 10
+click
+expect looks 2
+expect changed
+cmd KeyZ
+expect same
+key Escape
+on Cities
+click
+wait 0.3
+on Name
+click
+type houses
+on Save
+click
+mark
+wait 0.5
+on Cities
+click
+wait 0.3
+on Small
+click
+wait 1
+expect things 0
+on Cities
+click
+wait 0.3
+on Open houses
+click
+wait 1
+expect things 13
+expect looks 2
+expect same

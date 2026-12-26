@@ -2,10 +2,11 @@
 //! undo, saving and tests all have one place to look.
 
 use crate::clip::{Blueprint, Clip, loosen};
+use crate::deck::Decks;
 use crate::ground::Ground;
 use crate::land::{Chunk, Dab, HIGHEST, LOWEST, Land};
 use crate::nets::Nets;
-use crate::{Map, SCALE, to_world};
+use crate::{Design, Map, SCALE, Thing, What, to_world};
 use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -78,6 +79,8 @@ pub enum Command {
     Dab(Dab),
     /// How high all water stands, in metres.
     Water(f32),
+    /// Gives buildings another look.
+    Rework(BTreeSet<u32>, Arc<Design>),
 }
 
 /// Everything that is saved, and that can be undone.
@@ -88,7 +91,9 @@ pub(crate) struct State {
     pub train: Option<Stock>,
     #[serde(default = "some_cars")]
     pub cars: u32,
-    /// Saved in its own way.
+    /// Buildings, trees and the like. These two are saved in their own way.
+    #[serde(skip)]
+    pub things: Arc<BTreeMap<u32, Thing>>,
     #[serde(skip)]
     pub land: Option<Land>,
 }
@@ -110,9 +115,13 @@ pub struct Survey {
     pub caps: Vec<(Port, Fields)>,
 }
 
+/// How something was, and how it is now.
+type Change<T> = (Option<T>, Option<T>);
+
 /// One step back or forth: only what differs.
 struct Step {
-    pieces: Vec<(Option<Piece>, Option<Piece>)>,
+    pieces: Vec<Change<Piece>>,
+    things: Vec<Change<Thing>>,
     switches: Option<[BTreeMap<u32, usize>; 2]>,
     train: Option<[Option<Stock>; 2]>,
     cars: Option<[u32; 2]>,
@@ -131,6 +140,8 @@ pub const MOST_CARS: u32 = 200;
 fn some_cars() -> u32 {
     20
 }
+/// The most things that can stand on the land.
+const MOST_THINGS: usize = 20_000;
 /// The same for chunks of land, which are larger: about 200 MB.
 const CHUNKS: usize = 10_000;
 
@@ -138,11 +149,15 @@ pub struct City {
     map: Map,
     state: State,
     nets: Nets,
+    /// Where roads are, for what stands on them.
+    decks: Decks,
     ground: Ground,
     /// Goes up with every change.
     revision: u64,
     /// Goes up with every change that is not only of the land.
     laid: u64,
+    /// Goes up when buildings and trees change.
+    stood: u64,
     done: Vec<Step>,
     undone: Vec<Step>,
 }
@@ -152,13 +167,14 @@ impl City {
         let mut track = Track::new(System::Model);
         // Colours of the game: bed, steel and wood.
         track.fields.colors = [0, 1, 2];
-        Self::from_state(map, State { track, switches: BTreeMap::new(), train: None, cars: some_cars(), land: Some(Land::new(&map)) })
+        Self::from_state(map, State { track, switches: BTreeMap::new(), train: None, cars: some_cars(), things: Arc::default(), land: Some(Land::new(&map)) })
     }
 
     pub(crate) fn from_state(map: Map, state: State) -> Self {
         let nets = Nets::new(&state.track);
         let ground = Ground::new(state.land(), &state.track, nets.solved());
-        Self { map, state, nets, ground, revision: 0, laid: 0, done: vec![], undone: vec![] }
+        let decks = Decks::new(nets.solved());
+        Self { map, state, nets, decks, ground, revision: 0, laid: 0, stood: 0, done: vec![], undone: vec![] }
     }
     pub(crate) fn state(&self) -> &State {
         &self.state
@@ -191,6 +207,29 @@ impl City {
     pub fn laid(&self) -> u64 {
         self.laid
     }
+    /// The same for buildings, trees and everything else that is not track.
+    pub fn stood(&self) -> u64 {
+        self.stood
+    }
+    pub fn things(&self) -> &BTreeMap<u32, Thing> {
+        &self.state.things
+    }
+    /// Whether there is a piece of track or a thing with this number.
+    pub fn has(&self, id: u32) -> bool {
+        self.state.things.contains_key(&id) || self.nets.shared(id).is_some()
+    }
+    /// How high something stands, in the world: on the highest land under it,
+    /// or on the road that it is on. Lamps and benches stand on bridges too,
+    /// but a tree beside or under one stays on the land.
+    pub fn foot(&self, t: &Thing) -> f32 {
+        let land = self.on_land(t);
+        let What::Prop(p) = t.what else { return land };
+        let deck = self.decks.over(t.at).map(|z| to_world(DVec3::Z * z).y);
+        deck.filter(|d| *d > land && (p.of_street() || d - land < 1.0)).unwrap_or(land)
+    }
+    fn on_land(&self, t: &Thing) -> f32 {
+        t.ground().map(|p| { let w = to_world(p); self.ground.height(w.x, w.z) }).fold(f32::MIN, f32::max)
+    }
     /// The land with the track on it.
     pub fn ground(&self) -> &Ground {
         &self.ground
@@ -209,8 +248,8 @@ impl City {
     /// Another city in the place of this one. For everyone who watches the
     /// revision, that is a change like any other.
     pub fn become_city(&mut self, new: Self) {
-        let (revision, laid) = (self.revision + 1, self.laid + 1);
-        *self = Self { revision, laid, ..new };
+        let (revision, laid, stood) = (self.revision + 1, self.laid + 1, self.stood + 1);
+        *self = Self { revision, laid, stood, ..new };
     }
 
     // ---- Changes ----
@@ -225,7 +264,14 @@ impl City {
     /// step to undo.
     pub fn apply_in(&mut self, command: Command, stroke: Option<u64>) -> Result<Vec<u32>, String> {
         let (state, new) = self.changed(command)?;
-        let pieces = differences(&self.state.track.pieces, &state.track.pieces);
+        let pieces = differences(self.state.track.pieces.iter(), state.track.pieces.iter(), |p| p.id);
+        let things = if Arc::ptr_eq(&self.state.things, &state.things) { vec![] } else { differences(self.state.things.values(), state.things.values(), |t| t.id) };
+        for t in things.iter().filter_map(|d| d.1.as_ref()) {
+            t.corners().iter().try_for_each(|p| if self.map.holds(to_world(*p)) { Ok(()) } else { Err("That is over the edge of the map.".to_string()) })?;
+        }
+        if state.things.len() > MOST_THINGS.max(self.state.things.len()) {
+            return Err("There is no room for more buildings and trees.".into());
+        }
         for p in pieces.iter().filter_map(|d| d.1.as_ref()) {
             mixes(&state.track, p)?;
             state.track.check_piece(p).map_err(|e| format!("{}: {e}", state.track.name(p)))?;
@@ -242,6 +288,7 @@ impl City {
         }
         let step = Step {
             pieces,
+            things,
             switches: (state.switches != self.state.switches).then(|| [self.state.switches.clone(), state.switches.clone()]),
             train: (state.train != self.state.train).then_some([self.state.train, state.train]),
             cars: (state.cars != self.state.cars).then_some([self.state.cars, state.cars]),
@@ -250,9 +297,11 @@ impl City {
             stroke,
         };
         self.laid += (!step.pieces.is_empty() || step.switches.is_some() || step.train.is_some()) as u64;
+        self.stood += !step.things.is_empty() as u64;
         self.state = state;
         if let Some(n) = nets {
             self.nets = n;
+            self.decks = Decks::new(self.nets.solved());
         }
         self.settle();
         self.revision += 1;
@@ -295,6 +344,15 @@ impl City {
             new.iter().for_each(|p| _ = all.insert(p.id, p.clone()));
         }
         self.state.track.pieces = all.into_values().collect();
+        if !step.things.is_empty() {
+            let all = Arc::make_mut(&mut self.state.things);
+            for (a, b) in &step.things {
+                let (old, new) = if on { (a, b) } else { (b, a) };
+                old.iter().for_each(|t| _ = all.remove(&t.id));
+                new.iter().for_each(|t| _ = all.insert(t.id, t.clone()));
+            }
+            self.stood += 1;
+        }
         if let Some(s) = &step.switches {
             self.state.switches = s[on as usize].clone();
         }
@@ -312,6 +370,7 @@ impl City {
         }
         if !changes.is_empty() {
             self.nets = self.nets.after(&self.state.track, &changes);
+            self.decks = Decks::new(self.nets.solved());
         }
         self.settle();
         self.laid += (!changes.is_empty() || step.switches.is_some() || step.train.is_some()) as u64;
@@ -365,6 +424,16 @@ impl City {
             Command::Train(t) => s.train = t,
             Command::Cars(n) => s.cars = n.min(MOST_CARS),
             Command::Dab(d) => s.land.as_mut().ok_or("There is no land.")?.dab(&d)?,
+            Command::Rework(ids, look) => {
+                if look.parts().is_empty() {
+                    return Err("Something of the building has to stay. Remove it as a whole instead.".into());
+                }
+                let all = Arc::make_mut(&mut s.things);
+                for id in ids {
+                    let Some(What::House(d)) = all.get_mut(&id).map(|t| &mut t.what) else { return Err("This building is gone.".into()) };
+                    *d = look.clone();
+                }
+            }
             Command::Water(to) => s.land.as_mut().ok_or("There is no land.")?.set_water(to)?,
         }
         Ok((s, new))
@@ -380,6 +449,9 @@ impl City {
 
     /// Takes pieces away. What was attached to them stays where it is.
     fn take(&self, s: &mut State, ids: &BTreeSet<u32>) {
+        if ids.iter().any(|id| s.things.contains_key(id)) {
+            Arc::make_mut(&mut s.things).retain(|id, _| !ids.contains(id));
+        }
         s.track.pieces.retain(|p| !ids.contains(&p.id));
         s.switches.retain(|id, _| !ids.contains(id));
         s.track.pieces.retain_mut(|p| {
@@ -417,7 +489,16 @@ impl City {
         s.switches.extend(what.switches.iter().filter_map(|(id, w)| Some((*ids.get(id)?, *w))));
         s.track.pieces.extend(pieces);
         s.track.pieces.sort_by_key(|p| p.id);
-        Ok(ids.into_values().collect())
+        let mut new: Vec<u32> = ids.into_values().collect();
+        if !what.things.is_empty() {
+            let all = Arc::make_mut(&mut s.things);
+            for t in &what.things {
+                let id = if same { t.id } else { s.track.next += 1; s.track.next };
+                all.insert(id, Thing { id, at: (at + track::turn(t.at, yaw)).with_z(0.0), yaw: (t.yaw + yaw).rem_euclid(360.0), what: t.what.clone() });
+                new.push(id);
+            }
+        }
+        Ok(new)
     }
 
     /// Where the middle of a part comes to, and how far it is turned.
@@ -518,6 +599,98 @@ impl City {
         best.map(|b| b.1)
     }
 
+    /// Where a part without track goes when it is let go near a road: houses
+    /// stand beside it and look at it, in a row with their neighbours, and
+    /// lamps and benches are on the pavement.
+    pub fn beside(&self, clip: &Clip, at: DVec3, without: &BTreeSet<u32>) -> Option<(DVec3, f64)> {
+        let things = &clip.part.things;
+        if !clip.part.pieces.is_empty() || things.is_empty() {
+            return None;
+        }
+        let house = things.iter().any(|t| matches!(t.what, What::House(_)));
+        if !house && !things.iter().all(|t| matches!(t.what, What::Prop(p) if p.of_street())) {
+            return None;
+        }
+        // The front of the first one looks at the road, however it was copied.
+        let own = things.iter().find(|t| !house || matches!(t.what, What::House(_))).map_or(0.0, |t| t.yaw);
+        let (mut low, mut high) = (DVec3::MAX, DVec3::MIN);
+        things.iter().flat_map(|t| t.corners()).map(|p| track::turn(p, -own)).for_each(|p| (low, high) = (low.min(p), high.max(p)));
+        let deep = if house { high.y - low.y } else { 0.0 };
+        let mut best: Option<(f64, DVec3, DVec3, f64)> = None;
+        for p in self.solved().pieces.iter().filter(|p| p.fields.is_road() && !matches!(p.kind, Kind::Meet { .. })) {
+            let reach = p.fields.half() + deep + millimetres(8.0);
+            for r in &p.routes {
+                let l = r.length();
+                if (r.spot(l / 2.0).p - at).truncate().length() > reach + l {
+                    continue;
+                }
+                let n = (l / 8.0).ceil().max(1.0) as usize;
+                for s in (0..=n).map(|i| r.spot(l * i as f64 / n as f64)) {
+                    let d = (s.p - at).truncate().length();
+                    if d < reach && best.is_none_or(|b| d < b.0) {
+                        best = Some((d, s.p, s.left().with_z(0.0).normalize_or(DVec3::Y), p.fields.half()));
+                    }
+                }
+            }
+        }
+        let (_, p, left, half) = best?;
+        let out = if (at - p).dot(left) >= 0.0 { left } else { -left };
+        let yaw = (out.y.atan2(out.x).to_degrees() - 90.0).rem_euclid(360.0);
+        let along = track::turn(DVec3::X, yaw);
+        // Houses begin behind the pavement, and everything else ends with it.
+        let from = if house { half + millimetres(1.0) } else { half - millimetres(0.02) - (high.y - low.y) };
+        // On from where it was let go, which is between two spots.
+        let mut place = p + along * (at - p).dot(along) + out * (from - low.y) - along * (low.x + high.x) / 2.0;
+        if house {
+            // In a row, walls touch instead of standing in each other.
+            let mut by: Option<f64> = None;
+            for t in self.state.things.values().filter(|t| matches!(t.what, What::House(_)) && !without.contains(&t.id) && t.at.distance(place) < millimetres(60.0) && between(t.yaw, yaw).abs() < 4.0) {
+                let c = t.corners().map(|c| c - place);
+                let edge = |k: DVec3| (c.iter().map(|c| c.dot(k)).fold(f64::MAX, f64::min), c.iter().map(|c| c.dot(k)).fold(f64::MIN, f64::max));
+                let ((a, b), (front, back)) = (edge(along), edge(out));
+                if back < low.y || front > high.y {
+                    continue;
+                }
+                for d in [b - low.x, a - high.x] {
+                    if d.abs() < millimetres(4.0) && by.is_none_or(|b| d.abs() < b.abs()) {
+                        by = Some(d);
+                    }
+                }
+            }
+            place += along * by.unwrap_or(0.0);
+        }
+        Some((place.with_z(0.0), (yaw - own).rem_euclid(360.0)))
+    }
+
+    /// Buildings that stand on track or on a road.
+    fn blocked(track: &Track, solved: &Solved, things: &BTreeMap<u32, Thing>) -> Vec<Note> {
+        const WIDE: f64 = 400.0;
+        let key = |p: DVec3| ((p.x / WIDE).floor() as i32, (p.y / WIDE).floor() as i32);
+        let mut near: BTreeMap<(i32, i32), Vec<&Thing>> = BTreeMap::new();
+        for t in things.values().filter(|t| matches!(t.what, What::House(_))) {
+            let c = t.corners();
+            let (a, b) = (key(c.iter().copied().reduce(DVec3::min).unwrap()), key(c.iter().copied().reduce(DVec3::max).unwrap()));
+            (a.0..=b.0).flat_map(|x| (a.1..=b.1).map(move |y| (x, y))).for_each(|k| near.entry(k).or_default().push(t));
+        }
+        let mut found: BTreeMap<u32, u32> = BTreeMap::new();
+        for p in &solved.pieces {
+            let half = p.fields.half() * 0.8;
+            for s in p.routes.iter().flat_map(|r| &r.spots) {
+                for q in [-half, 0.0, half].map(|x| s.at(x, 0.0)) {
+                    for t in near.get(&key(q)).into_iter().flatten() {
+                        // Bridges and tunnels are somewhere else.
+                        let [a, b] = t.around();
+                        let d = track::turn(q - t.at, -t.yaw) * SCALE;
+                        if a.x < d.x && d.x < b.x && a.y < d.y && d.y < b.y && s.p.z.abs() < 40.0 {
+                            found.entry(t.id).or_insert(p.id);
+                        }
+                    }
+                }
+            }
+        }
+        found.into_iter().filter_map(|(t, p)| Some(Note { piece: Some(t), text: format!("It stands on {}.", track.name(track.piece(p)?)) })).collect()
+    }
+
     /// The ends that would be open if these pieces were gone.
     fn open_without(&self, ids: &BTreeSet<u32>) -> Vec<End> {
         let s = self.solved();
@@ -532,7 +705,10 @@ impl City {
 
     /// All pieces that are connected with any of these.
     pub fn connected(&self, ids: &BTreeSet<u32>) -> BTreeSet<u32> {
-        self.nets.connected(ids)
+        let mut all = self.nets.connected(ids);
+        // Buildings are connected to nothing, but they stay chosen.
+        all.extend(ids.iter().filter(|id| self.state.things.contains_key(id)));
+        all
     }
 
     /// Whether a piece is on the map, and not too deep or too high.
@@ -558,10 +734,11 @@ impl City {
     /// What is wrong with the track, and where its pillars are. Takes longer
     /// in a large city, so the answer can be worked out somewhere else.
     pub fn survey(&self) -> impl FnOnce() -> Survey + Send + 'static {
-        let (track, solved, ground) = (self.track().clone(), self.solved().clone(), self.ground.clone());
+        let (track, solved, ground, things) = (self.track().clone(), self.solved().clone(), self.ground.clone(), self.state.things.clone());
         move || {
             let mut notes = track.advice(&solved);
             notes.extend(ground.notes());
+            notes.extend(Self::blocked(&track, &solved, &things));
             let (bores, spans) = ground.built();
             let caps = solved.open.iter().filter_map(|e| Some((solved.port(*e)?, solved.piece(e.0)?.fields.clone()))).filter(|c| c.1.is_road()).collect();
             Survey { levels: track::cross::levels(&solved).0, caps, notes, posts: track.posts_on(&solved, |p| ground.under(p)).0, bores, spans }
@@ -660,20 +837,20 @@ fn differing(old: &Land, new: &Land) -> BTreeMap<usize, [Option<Arc<Chunk>>; 2]>
 }
 
 /// What differs between two lists that are in the order of their ids.
-fn differences(old: &[Piece], new: &[Piece]) -> Vec<(Option<Piece>, Option<Piece>)> {
-    let (mut a, mut b) = (old.iter().peekable(), new.iter().peekable());
+fn differences<'a, T: Clone + PartialEq + 'a>(old: impl Iterator<Item = &'a T>, new: impl Iterator<Item = &'a T>, id: impl Fn(&T) -> u32) -> Vec<Change<T>> {
+    let (mut a, mut b) = (old.peekable(), new.peekable());
     let mut out = vec![];
     loop {
         match (a.peek(), b.peek()) {
             (None, None) => return out,
-            (Some(p), Some(q)) if p.id == q.id => {
+            (Some(p), Some(q)) if id(p) == id(q) => {
                 if p != q {
                     out.push((Some((*p).clone()), Some((*q).clone())));
                 }
                 a.next();
                 b.next();
             }
-            (Some(p), q) if q.is_none_or(|q| p.id < q.id) => out.push((a.next().cloned(), None)),
+            (Some(p), q) if q.is_none_or(|q| id(p) < id(q)) => out.push((a.next().cloned(), None)),
             _ => out.push((None, b.next().cloned())),
         }
     }
@@ -682,13 +859,17 @@ fn differences(old: &[Piece], new: &[Piece]) -> Vec<(Option<Piece>, Option<Piece
 impl Step {
     /// Goes on with a step that came right after it.
     fn join(&mut self, next: Step) {
-        let id = |d: &(Option<Piece>, Option<Piece>)| d.0.as_ref().or(d.1.as_ref()).map(|p| p.id);
-        for n in next.pieces {
-            match self.pieces.iter_mut().find(|d| id(d) == id(&n)) {
-                Some(d) => d.1 = n.1,
-                None => self.pieces.push(n),
+        fn join<T>(all: &mut Vec<Change<T>>, next: Vec<Change<T>>, id: impl Fn(&T) -> u32) {
+            let of = |d: &Change<T>| d.0.as_ref().or(d.1.as_ref()).map(&id);
+            for n in next {
+                match all.iter_mut().find(|d| of(d) == of(&n)) {
+                    Some(d) => d.1 = n.1,
+                    None => all.push(n),
+                }
             }
         }
+        join(&mut self.pieces, next.pieces, |p| p.id);
+        join(&mut self.things, next.things, |t| t.id);
         if let Some([a, b]) = next.switches {
             self.switches = Some([self.switches.take().map_or(a, |s| { let [a, _] = s; a }), b]);
         }
@@ -805,16 +986,17 @@ mod tests {
             (seed >> 33) as usize % n
         };
         let mut saw = vec![c.state.clone()];
-        let mut kinds = [0; 11];
-        for turn in 0..400 {
-            let ids: Vec<u32> = c.track().pieces.iter().map(|p| p.id).collect();
+        let houses: Vec<Arc<Design>> = crate::build::ready().into_iter().flatten().map(Arc::new).collect();
+        let mut kinds = [0; 13];
+        for turn in 0..600 {
+            let ids: Vec<u32> = c.track().pieces.iter().map(|p| p.id).chain(c.things().keys().copied()).collect();
             let mut some = |n: usize| -> BTreeSet<u32> { if ids.is_empty() { BTreeSet::new() } else { (0..n).map(|_| ids[dice(ids.len())]).collect() } };
             let (few, one) = (some(4), some(1).pop_first());
             let spot = DVec3::new(dice(8000) as f64 - 4000.0, dice(8000) as f64 - 4000.0, 0.0);
             let yaw = dice(24) as f64 * 15.0;
             let end = (!c.solved().open.is_empty()).then(|| c.solved().open[dice(c.solved().open.len())]);
             let kind = [straight(0.0), Kind::Curve { left: true, rise: 0.0 }, Kind::Curve { left: false, rise: 20.0 }, Kind::Junction { fork: Fork::Left, length: Len::Units(1.0) }][dice(4)].clone();
-            let which = dice(11);
+            let which = dice(13);
             let command = match (which, one, end) {
                 (0, ..) => one_of(kind, On::Ground(spot, yaw)),
                 (1, _, Some(e)) => one_of(kind, On::End(e)),
@@ -830,6 +1012,12 @@ mod tests {
                 (6, Some(i), _) => Command::Switch(i, dice(3)),
                 (7, ..) => Command::Dab(Dab { at: glam::Vec2::new(dice(700) as f32 - 350.0, dice(700) as f32 - 350.0), radius: 5.0 + dice(60) as f32, way: [Way::Raise(dice(30) as f32 - 12.0), Way::Smooth(0.5), Way::Paint(Paint::Sand)][dice(3)] }),
                 (9, ..) => Command::Lay(vec![Laid::new([straight(0.0), Kind::Meet { length: Len::Units(1.0), arms: 4 }][dice(2)].clone(), road(1), end.filter(|_| dice(2) == 0).map_or(On::Ground(spot, yaw), On::End))]),
+                (11, ..) => Command::Place(Arc::new(Blueprint { things: vec![thing(What::House(houses[dice(houses.len())].clone())), thing(What::Prop(crate::Prop::ALL[dice(12)]))], ..Default::default() }), Put::Ground(spot, yaw)),
+                (12, ..) => {
+                    let some: BTreeSet<u32> = c.things().values().filter(|t| matches!(t.what, What::House(_))).map(|t| t.id).take(1 + dice(3)).collect();
+                    if some.is_empty() { continue }
+                    Command::Rework(some, houses[dice(houses.len())].clone())
+                }
                 (10, ..) => Command::Cars(dice(50) as u32),
                 (8, ..) => Command::Water(dice(20) as f32 - 10.0),
                 _ => continue,
@@ -847,12 +1035,12 @@ mod tests {
             afresh(&c);
         }
         assert!(kinds.iter().all(|n| *n > 5), "{kinds:?}");
-        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.train == b.train && a.cars == b.cars && a.land == b.land;
+        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.train == b.train && a.cars == b.cars && a.things == b.things && a.land == b.land;
         for s in saw.iter().rev().skip(1) {
             assert!(c.undo());
             assert!(same(&c.state, s));
         }
-        assert!(!c.undo() && c.track().pieces.is_empty());
+        assert!(!c.undo() && c.track().pieces.is_empty() && c.things().is_empty());
         for s in saw.iter().skip(1) {
             assert!(c.redo());
             assert!(same(&c.state, s));
@@ -969,6 +1157,101 @@ mod tests {
 
     fn road(n: u32) -> Own {
         Own::from_iter([("cars".to_string(), n.into())])
+    }
+
+    fn thing(what: What) -> Thing {
+        Thing { id: 0, what, at: DVec3::ZERO, yaw: 0.0 }
+    }
+    fn only(what: What) -> Arc<Blueprint> {
+        Arc::new(Blueprint { things: vec![thing(what)], ..Default::default() })
+    }
+
+    /// What this stage is for: a changed house, kept and placed along a street.
+    #[test]
+    fn a_street_of_changed_houses() {
+        let mut c = City::default();
+        let row = |k| Laid::new(k, road(1), On::Last);
+        let first = Laid { on: On::Ground(DVec3::new(-600.0, 0.0, 0.0), 0.0), ..row(straight(0.0)) };
+        c.apply(Command::Lay(vec![first, row(straight(0.0))])).unwrap();
+        let cottage = Arc::new(crate::build::ready()[0][0].clone());
+        let id = c.apply(Command::Place(only(What::House(cottage.clone())), Put::Ground(DVec3::new(0.0, 2000.0, 0.0), 30.0))).unwrap()[0];
+        let mut new = (*cottage).clone();
+        new.name = "Mine".into();
+        new.put(crate::build::Part { piece: crate::build::Piece::Gate, at: [0, -1, 0], turn: 0, color: 6, trim: 1 });
+        c.apply(Command::Rework(set(&[id]), Arc::new(new))).unwrap();
+        // Kept, and read again as a file.
+        let part = Blueprint::load(&c.copy(&set(&[id])).0.save()).unwrap();
+        let clip = Clip::new(part.clone(), c.track());
+        let part = Arc::new(part);
+        let deep = clip.part.things[0].around();
+        for i in 0..5 {
+            // Not very exact, as with a mouse, on both sides.
+            let at = DVec3::new(-450.0 + i as f64 * 105.0, if i == 4 { -160.0 } else { 130.0 + 15.0 * i as f64 }, 0.0);
+            let (at, yaw) = c.beside(&clip, at, &set(&[])).unwrap();
+            // It was copied while it stood askew.
+            assert!(between(yaw + 30.0, if i == 4 { 180.0 } else { 0.0 }).abs() < 0.01, "{yaw}");
+            c.apply(Command::Place(part.clone(), Put::Ground(at, yaw))).unwrap();
+        }
+        assert_eq!(c.things().len(), 6);
+        let row: Vec<&Thing> = c.things().values().skip(1).take(4).collect();
+        for w in row.windows(2) {
+            // Wall to wall, and in a line.
+            assert!(((w[1].at.x - w[0].at.x) * SCALE - (deep[1].x - deep[0].x)).abs() < 0.01, "{} {}", w[0].at, w[1].at);
+            assert!((w[1].at.y - w[0].at.y).abs() < 0.01);
+        }
+        assert!(c.advice().is_empty(), "{:?}", c.advice());
+        // On the road, that is said.
+        let bad = c.apply(Command::Place(part, Put::Ground(DVec3::ZERO, 0.0))).unwrap()[0];
+        let notes = c.advice();
+        assert!(notes.len() == 1 && notes[0].piece == Some(bad) && notes[0].text.contains("stands on"), "{notes:?}");
+        // Lamps go onto the pavement, and trees wherever they are put.
+        let near = DVec3::new(100.0, 90.0, 0.0);
+        let lamp = Clip::new((*only(What::Prop(crate::Prop::Lamp))).clone(), c.track());
+        let (at, _) = c.beside(&lamp, near, &set(&[])).unwrap();
+        assert!((36.0..54.0).contains(&at.y));
+        assert!(c.beside(&Clip::new((*only(What::Prop(crate::Prop::Oak))).clone(), c.track()), near, &set(&[])).is_none());
+        // Things go along with the land, and not over the edge.
+        let t = c.things()[&id].clone();
+        let w = to_world(t.at);
+        c.apply(Command::Dab(Dab { at: glam::Vec2::new(w.x, w.z), radius: 30.0, way: Way::Raise(8.0) })).unwrap();
+        assert!(c.foot(&t) > 7.5);
+        let edge = Put::Ground(DVec3::X * millimetres(499.0), 0.0);
+        assert!(c.apply(Command::Move(set(&[id]), edge)).unwrap_err().contains("edge"));
+        assert!(c.apply(Command::Rework(set(&[id]), Arc::new(Design::default()))).is_err());
+    }
+
+    #[test]
+    fn lamps_stand_on_pavements_and_bridges() {
+        let mut c = City::default();
+        let bridge = Kind::Bridge { length: Len::Units(8.0), height: 70.0 };
+        let id = c.apply(Command::Lay(vec![Laid::new(bridge, road(1), On::Ground(DVec3::ZERO, 0.0))])).unwrap()[0];
+        let (long, top) = { let s = c.solved().piece(id).unwrap(); (s.routes[0].length(), s.routes[0].spot(s.routes[0].length() / 2.0).p) };
+        let mut put = |p: crate::Prop, at: DVec3| {
+            let part = only(What::Prop(p));
+            let (at, yaw) = c.beside(&Clip::new((*part).clone(), c.track()), at, &set(&[])).unwrap_or((at, 0.0));
+            let id = c.apply(Command::Place(part, Put::Ground(at, yaw))).unwrap()[0];
+            let t = c.things()[&id].clone();
+            (c.foot(&t) as f64, t)
+        };
+        // On the pavement at its beginning, on its middle, and beside it.
+        let high = 5.4 * SCALE;
+        let near = put(crate::Prop::Bench, DVec3::new(long * 0.01, 50.0, 0.0));
+        assert!((near.0 - high).abs() < 0.15, "{}", near.0);
+        assert!(top.z > 60.0);
+        for p in [crate::Prop::Lamp, crate::Prop::Shelter] {
+            let on = put(p, top.with_z(0.0) + DVec3::Y * 48.0);
+            assert!((on.0 - high - top.z * SCALE).abs() < 0.05, "{}", on.0);
+            // Nothing of it reaches over the edge or the lanes.
+            let ys = on.1.corners().map(|q| q.y);
+            assert!(ys.iter().all(|y| (36.0..54.0).contains(y)), "{ys:?}");
+        }
+        assert!(put(crate::Prop::Oak, top.with_z(0.0) + DVec3::Y * 40.0).0.abs() < 0.01);
+        assert!(put(crate::Prop::Lamp, DVec3::Y * 600.0).0.abs() < 0.01);
+        // Without the bridge, they are on the land.
+        c.apply(Command::Remove(set(&[id]))).unwrap();
+        assert!(c.things().values().all(|t| c.foot(t).abs() < 0.01));
+        c.undo();
+        assert_eq!(c.things().values().filter(|t| c.foot(t) > 5.0).count(), 2);
     }
 
     #[test]

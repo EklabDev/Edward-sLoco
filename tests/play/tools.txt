@@ -70,11 +70,14 @@ click
 expect pieces 3
 key Escape
 # A frame around all three.
+over 0 0
+scroll -4
+wait 1.5
 down ShiftLeft
-over -60 -60
+over -33 -12
 press
 over 0 0
-over 90 80
+over 113 40
 wait 0.3
 shot target/play/tools-6-frame.png
 release

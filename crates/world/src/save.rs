@@ -2,13 +2,16 @@
 //! older ones are brought up to date when they are read.
 
 use crate::city::State;
-use crate::{Blueprint, City, Map};
+use crate::{Blueprint, City, Design, Map, Prop, Thing, What};
+use glam::DVec3;
+use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 use serde_json::{Value, json};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 /// Goes up when a file from before could not be read anymore, together with a
 /// new step in `update` and a file of the old format in `tests/saves`.
-pub const VERSION: u64 = 3;
+pub const VERSION: u64 = 4;
 const GAME: &str = "TrackGame";
 
 impl City {
@@ -20,8 +23,8 @@ impl City {
     pub fn saver(&self) -> impl FnOnce() -> String + Send + 'static {
         let (map, state) = (*self.map(), self.state().clone());
         move || {
-            let State { track, switches, train, cars, land } = state;
-            json!({ "game": GAME, "version": VERSION, "map": map.size(), "track": track, "switches": switches, "train": train, "cars": cars, "land": land.as_ref().map(crate::Land::save) }).to_string()
+            let State { track, switches, train, cars, things, land } = state;
+            json!({ "game": GAME, "version": VERSION, "map": map.size(), "track": track, "switches": switches, "train": train, "cars": cars, "stands": Stands::of(things.values()), "land": land.as_ref().map(crate::Land::save) }).to_string()
         }
     }
 
@@ -29,11 +32,14 @@ impl City {
     pub fn load(text: &str) -> Result<Self, String> {
         let mut all = read(text)?;
         let map = Map::new(all["map"].as_f64().ok_or("This city has no map.")? as f32)?;
-        let land = all["land"].take();
+        let (land, stands) = (all["land"].take(), all["stands"].take());
         let mut state: State = serde_json::from_value(all.take()).map_err(|e| format!("This city cannot be read: {e}"))?;
         state.land = Some(crate::Land::load(&map, &land)?);
         put_right(&mut state.track.pieces)?;
-        state.track.next = state.track.pieces.iter().map(|p| p.id).max().unwrap_or(0).max(state.track.next);
+        let things = Stands::read(stands)?;
+        ids(state.track.pieces.iter().map(|p| p.id).chain(things.iter().map(|t| t.id)))?;
+        state.things = Arc::new(things.into_iter().map(|t| (t.id, t)).collect());
+        state.track.next = state.track.pieces.iter().map(|p| p.id).chain(state.things.keys().copied()).max().unwrap_or(0).max(state.track.next);
         state.track.check()?;
         Ok(Self::from_state(map, state))
     }
@@ -41,18 +47,71 @@ impl City {
 
 impl Blueprint {
     pub fn save(&self) -> String {
-        json!({ "game": GAME, "version": VERSION, "blueprint": self }).to_string()
+        json!({ "game": GAME, "version": VERSION, "blueprint": self, "stands": Stands::of(&self.things) }).to_string()
     }
 
     pub fn load(text: &str) -> Result<Self, String> {
         let mut all = read(text)?;
         let mut b: Self = serde_json::from_value(all["blueprint"].take()).map_err(|e| format!("This blueprint cannot be read: {e}"))?;
         put_right(&mut b.pieces)?;
+        b.things = Stands::read(all["stands"].take())?;
         let mut like = City::default().track().clone_empty();
         like.pieces = b.pieces.clone();
         like.check()?;
         Ok(b)
     }
+}
+
+/// Buildings, trees and the like in a file. A look that many buildings share
+/// is only there once.
+#[derive(Default, Serialize, Deserialize)]
+struct Stands {
+    looks: Vec<Arc<Design>>,
+    /// Number, look, place and direction.
+    houses: Vec<(u32, usize, f64, f64, f64)>,
+    props: Vec<(u32, Prop, f64, f64, f64)>,
+}
+
+impl Stands {
+    fn of<'a>(things: impl IntoIterator<Item = &'a Thing>) -> Self {
+        let mut out = Self::default();
+        let mut known: HashMap<Arc<Design>, usize> = HashMap::new();
+        for t in things {
+            match &t.what {
+                What::Prop(p) => out.props.push((t.id, *p, t.at.x, t.at.y, t.yaw)),
+                What::House(d) => {
+                    let k = *known.entry(d.clone()).or_insert_with(|| { out.looks.push(d.clone()); out.looks.len() - 1 });
+                    out.houses.push((t.id, k, t.at.x, t.at.y, t.yaw));
+                }
+            }
+        }
+        out
+    }
+
+    fn read(from: Value) -> Result<Vec<Thing>, String> {
+        if from.is_null() {
+            return Ok(vec![]);
+        }
+        let mut s: Self = serde_json::from_value(from).map_err(|e| format!("The buildings in this file cannot be read: {e}"))?;
+        s.looks.iter_mut().try_for_each(|d| Arc::make_mut(d).check())?;
+        let mut out = vec![];
+        for (id, k, x, y, yaw) in s.houses {
+            let look = s.looks.get(k).ok_or("A building in this file has no look.")?;
+            out.push(Thing { id, what: What::House(look.clone()), at: DVec3::new(x, y, 0.0), yaw });
+        }
+        out.extend(s.props.into_iter().map(|(id, p, x, y, yaw)| Thing { id, what: What::Prop(p), at: DVec3::new(x, y, 0.0), yaw }));
+        if out.iter().any(|t| t.at.abs().max_element() > 1e6 || !t.at.is_finite() || !t.yaw.is_finite()) {
+            return Err("A building in this file is nowhere near the map.".into());
+        }
+        out.sort_by_key(|t| t.id);
+        Ok(out)
+    }
+}
+
+fn ids(all: impl Iterator<Item = u32>) -> Result<BTreeSet<u32>, String> {
+    let mut seen = BTreeSet::new();
+    let twice = all.into_iter().any(|id| !seen.insert(id));
+    if twice { Err("Two pieces in this file have the same number.".into()) } else { Ok(seen) }
 }
 
 fn read(text: &str) -> Result<Value, String> {
@@ -70,16 +129,13 @@ fn read(text: &str) -> Result<Value, String> {
 /// Brings a file from an older version up to date, one version at a time.
 fn update(all: Value, _version: u64) -> Value {
     // Version 1 had no land. Without any, it is flat. Version 2 had no roads,
-    // and so no cars.
+    // and so no cars. Version 3 had no buildings.
     all
 }
 
 fn put_right(pieces: &mut [track::Piece]) -> Result<(), String> {
     pieces.sort_by_key(|p| p.id);
-    let ids: BTreeSet<u32> = pieces.iter().map(|p| p.id).collect();
-    if ids.len() != pieces.len() {
-        return Err("Two pieces in this file have the same number.".into());
-    }
+    let ids = ids(pieces.iter().map(|p| p.id))?;
     if pieces.iter().any(|p| p.at.abs().max_element() > 1e6 || !p.at.is_finite() || !p.yaw.is_finite()) {
         return Err("A piece in this file is nowhere near the map.".into());
     }
@@ -94,7 +150,6 @@ mod tests {
     use crate::{Command, Dab, Laid, On, Paint, Put, Stock, Way};
     use track::{Kind, Len, Own};
     use glam::Vec2;
-    use std::sync::Arc;
 
     fn city() -> City {
         let mut c = City::new(Map::new(500.0).unwrap());
@@ -114,6 +169,11 @@ mod tests {
         let start = On::Ground(glam::DVec3::new(-80.0, -1000.0, 0.0), 90.0);
         c.apply(Command::Lay(vec![road(line(6.0), start), road(Kind::Meet { length: Len::Units(1.0), arms: 4 }, On::Last), road(line(3.0), On::Last)])).unwrap();
         c.apply(Command::Cars(12)).unwrap();
+        // Two houses that look the same, and a tree.
+        let at = |what, x: f64| Thing { id: 0, what, at: glam::DVec3::X * x, yaw: 30.0 };
+        let look = Arc::new(crate::build::ready()[0][1].clone());
+        let things = vec![at(What::House(look.clone()), 0.0), at(What::House(look), 200.0), at(What::Prop(Prop::Oak), 333.3)];
+        c.apply(Command::Place(Arc::new(Blueprint { things, ..Default::default() }), Put::Ground(glam::DVec3::Y * 1500.0, 0.0))).unwrap();
         c
     }
 
@@ -162,6 +222,17 @@ mod tests {
         assert_eq!(Blueprint::load(include_str!("../tests/saves/blueprint-3.json")).unwrap().pieces.len(), 8);
     }
 
+    /// Buildings and trees came with this one.
+    #[test]
+    fn version_4_can_be_read() {
+        let c = City::load(include_str!("../tests/saves/city-4.json")).unwrap();
+        assert_eq!((c.track().pieces.len(), c.things().len()), (21, 3));
+        let looks: Vec<_> = c.things().values().filter_map(|t| if let What::House(d) = &t.what { Some(d) } else { None }).collect();
+        assert!(looks.len() == 2 && Arc::ptr_eq(looks[0], looks[1]) && looks[0].parts().len() > 40);
+        let b = Blueprint::load(include_str!("../tests/saves/blueprint-4.json")).unwrap();
+        assert_eq!((b.pieces.len(), b.things.len()), (8, 3));
+    }
+
     #[test]
     #[ignore = "writes the files for the test above when there is a new version"]
     fn write_files() {
@@ -169,7 +240,7 @@ mod tests {
         let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/saves");
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(format!("{dir}/city-{VERSION}.json"), c.save()).unwrap();
-        let some = c.track().pieces.iter().take(5).chain(c.track().pieces.iter().rev().take(3)).map(|p| p.id).collect();
+        let some = c.track().pieces.iter().take(5).chain(c.track().pieces.iter().rev().take(3)).map(|p| p.id).chain(c.things().keys().copied()).collect();
         std::fs::write(format!("{dir}/blueprint-{VERSION}.json"), c.copy(&some).0.save()).unwrap();
     }
 
@@ -177,11 +248,12 @@ mod tests {
     fn bad_files_are_refused() {
         let good = city().save();
         for (from, to, why) in [
-            ("\"version\":3", "\"version\":99", "newer"),
-            ("\"version\":3", "\"version\":null", "which version"),
+            ("\"version\":4", "\"version\":99", "newer"),
+            ("\"version\":4", "\"version\":null", "which version"),
             ("TrackGame", "Other", "not a file"),
             ("\"map\":500.0", "\"map\":5.0", "between"),
             ("\"gauge\":16.5", "\"gauge\":-3", "gauge"),
+            ("[\"Door\",-1,-2,", "[\"Door\",-1,-99,", "do not belong"),
             ("\"id\":2,", "\"id\":1,", "same number"),
         ] {
             assert!(good.contains(from), "{from}");

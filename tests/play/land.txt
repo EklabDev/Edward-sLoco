@@ -46,6 +46,9 @@ wait 0.3
 mark
 shot target/play/land-2-river.png
 # Track, all at one height.
+over 0 0
+scroll -4
+wait 1.5
 key Digit1
 over -90 0
 wait 0.2

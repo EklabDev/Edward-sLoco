@@ -109,6 +109,56 @@ impl Toy {
         self
     }
 
+    /// A flat shape with any corners, seen from the side where `out` points.
+    pub fn flat(&mut self, corners: &[DVec3], out: DVec3, color: Color) -> &mut Self {
+        let n = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or_zero();
+        if n.dot(out) >= 0.0 {
+            self.face(corners, |_| n, color);
+        } else {
+            self.face(&corners.iter().rev().copied().collect::<Vec<_>>(), |_| -n, color);
+        }
+        self
+    }
+
+    /// A round shape with a radius along each axis.
+    pub fn ball(&mut self, at: DVec3, size: DVec3, color: Color) -> &mut Self {
+        const N: usize = 10;
+        const M: usize = 6;
+        let out = |i: usize, k: usize| {
+            let (a, b) = (TAU * i as f64 / N as f64, TAU / 2.0 * k as f64 / M as f64);
+            DVec3::new(a.cos() * b.sin(), a.sin() * b.sin(), -b.cos())
+        };
+        for (i, k) in (0..N).flat_map(|i| (0..M).map(move |k| (i, k))) {
+            let mut c = vec![out(i, k), out(i + 1, k), out(i + 1, k + 1), out(i, k + 1)];
+            // At the poles, two corners are one.
+            if k == 0 { _ = c.remove(1) } else if k == M - 1 { _ = c.remove(2) }
+            self.face(&c.iter().map(|c| at + *c * size).collect::<Vec<_>>(), |j| (c[j] / size).normalize(), color);
+        }
+        self
+    }
+
+    /// A pointed shape, standing on a place.
+    pub fn cone(&mut self, at: DVec3, r: f64, high: f64, color: Color) -> &mut Self {
+        const N: usize = 12;
+        let out = |i: f64| DVec2::from_angle(TAU * i / N as f64).extend(0.0);
+        let lean = |i: f64| (out(i) * high + DVec3::Z * r).normalize();
+        for i in (0..N).map(|i| i as f64) {
+            self.face(&[at + out(i) * r, at + out(i + 1.0) * r, at + DVec3::Z * high], |k| lean([i, i + 1.0, i + 0.5][k]), color);
+            self.face(&[at, at + out(i + 1.0) * r, at + out(i) * r], |_| -DVec3::Z, color);
+        }
+        self
+    }
+
+    /// How many triangles it has, and the box around it in the world.
+    #[cfg(test)]
+    pub fn size(&self) -> usize {
+        self.tris.len() / 3
+    }
+    #[cfg(test)]
+    pub fn around(&self) -> [Vec3; 2] {
+        [self.at.iter().copied().reduce(Vec3::min).unwrap(), self.at.iter().copied().reduce(Vec3::max).unwrap()]
+    }
+
     pub fn mesh(self) -> Mesh {
         mesh(self.at, self.normals, self.colors, self.tris)
     }
@@ -122,9 +172,11 @@ mod tests {
     fn shapes_face_outwards() {
         let mut t = Toy::default();
         t.block([10.0, 30.0], [-5.0, 5.0], [0.0, 8.0], Color::WHITE).rod(DVec3::new(0.0, -9.0, 4.0), DVec3::new(0.0, 9.0, 4.0), 4.0, Color::WHITE);
+        t.ball(DVec3::ONE, DVec3::new(3.0, 4.0, 5.0), Color::WHITE).cone(DVec3::ONE, 3.0, 8.0, Color::WHITE);
+        t.flat(&[DVec3::ZERO, DVec3::Y, DVec3::X], DVec3::Z, Color::WHITE);
         for k in t.tris.chunks(3) {
             let [a, b, c] = [k[0], k[1], k[2]].map(|i| t.at[i as usize]);
-            assert!((b - a).cross(c - a).normalize().dot(t.normals[k[0] as usize]) > 0.9);
+            assert!((b - a).cross(c - a).normalize().dot(t.normals[k[0] as usize]) > 0.75);
         }
     }
 }

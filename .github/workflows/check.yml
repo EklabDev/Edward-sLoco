@@ -37,7 +37,9 @@ jobs:
       - run: cargo build --release --locked
       - name: Lay track and ride on it
         run: for s in tests/play/*.txt; do echo "$s"; ./target/release/trackgame --play "$s" || exit 1; done
+      # Also after a failure: the pictures show what went wrong.
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
           name: trackgame-${{ runner.os }}
           path: |

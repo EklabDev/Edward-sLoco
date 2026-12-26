@@ -129,10 +129,19 @@ fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder
                 "A new city.".into()
             }),
             Ask::Keep(name) => proper(name).and_then(|name| {
-                if lay.chosen.is_empty() {
+                // The building that is open, or what is chosen.
+                let ids = lay.house().map_or_else(|| lay.chosen.clone(), |id| [id].into());
+                if ids.is_empty() {
                     return Err("Choose some pieces first.".into());
                 }
-                let (part, _) = town.city.copy(&lay.chosen);
+                let (mut part, _) = town.city.copy(&ids);
+                if let ([], [t]) = (&part.pieces[..], &mut part.things[..]) {
+                    t.yaw = 0.0;
+                    // It has the name that it has in the toolbox.
+                    if let world::What::House(d) = &mut t.what {
+                        std::sync::Arc::make_mut(d).name = name.clone();
+                    }
+                }
                 folder.write(Shelf::Blueprints, &name, &part.save())?;
                 kit.keep(&name, part, town.city.track());
                 Ok(format!("\"{name}\" is in your toolbox."))

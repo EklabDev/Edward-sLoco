@@ -1,5 +1,6 @@
 //! A part of a city on its own: for copies, for moving, and to keep.
 
+use crate::Thing;
 use crate::city::State;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
@@ -13,6 +14,9 @@ pub struct Blueprint {
     pub pieces: Vec<Piece>,
     #[serde(default)]
     pub switches: BTreeMap<u32, usize>,
+    /// Buildings, trees and the like. Saved in their own way.
+    #[serde(skip)]
+    pub things: Vec<Thing>,
 }
 
 impl Blueprint {
@@ -24,6 +28,11 @@ impl Blueprint {
         for s in solved.pieces.iter().filter(|p| ids.contains(&p.id)).flat_map(|p| &p.routes).flat_map(|r| &r.spots) {
             (low, high) = (low.min(s.p), high.max(s.p));
         }
+        let mut things: Vec<Thing> = state.things.values().filter(|t| ids.contains(&t.id)).cloned().collect();
+        for t in &things {
+            // Alone, the middle of a building is its own.
+            (low, high) = (low.min(t.at), high.max(t.at));
+        }
         let middle = if low.x <= high.x { onto((low + high) / 2.0) } else { DVec3::ZERO };
         let mut pieces: Vec<Piece> = state.track.pieces.iter().filter(|p| ids.contains(&p.id)).cloned().collect();
         pieces.retain_mut(|p| {
@@ -31,7 +40,8 @@ impl Blueprint {
             !lost || loosen(p, solved)
         });
         pieces.iter_mut().filter(|p| p.on.is_none()).for_each(|p| p.at -= middle);
-        (Self { pieces, switches: state.switches.iter().filter(|s| ids.contains(s.0)).map(|(a, b)| (*a, *b)).collect() }, middle)
+        things.iter_mut().for_each(|t| t.at = (t.at - middle).with_z(0.0));
+        (Self { pieces, things, switches: state.switches.iter().filter(|s| ids.contains(s.0)).map(|(a, b)| (*a, *b)).collect() }, middle)
     }
 }
 
@@ -72,7 +82,7 @@ impl Clip {
             let half = p.fields.half();
             p.routes.iter().flat_map(|r| &r.spots).flat_map(|s| [-half, half].map(|x| DVec3 { z: s.p.z, ..s.at(x, 0.0) })).collect::<Vec<_>>()
         };
-        let edge = solved.pieces.iter().flat_map(|p| sides(p)).collect();
+        let edge = solved.pieces.iter().flat_map(|p| sides(p)).chain(part.things.iter().flat_map(|t| t.corners())).collect();
         Self { part, solved, edge }
     }
 

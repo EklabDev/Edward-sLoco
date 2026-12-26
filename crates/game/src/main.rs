@@ -2,11 +2,13 @@
 
 mod camera;
 mod files;
+mod house;
 mod kit;
 mod lay;
 mod map;
 mod play;
 mod rails;
+mod site;
 mod streets;
 mod toy;
 mod train;
@@ -26,6 +28,12 @@ pub enum Ask {
     Item(usize),
     /// A blueprint, by its number.
     Print(usize),
+    /// A building, a tree or a lamp from the toolbox, by its number.
+    Stand(usize),
+    /// Opens a building to change it.
+    Open(u32),
+    /// Gives buildings another look. Those of the same stroke are undone together.
+    Rework(Vec<u32>, std::sync::Arc<world::Design>, Option<u64>),
     /// More pieces like this one.
     Like(u32),
     /// Do what is shown.
@@ -203,7 +211,7 @@ fn main() -> AppExit {
         .add_systems(Last, (close, leave).chain())
         .init_resource::<files::Folder>()
         .init_resource::<kit::Kit>()
-        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, camera::plugin, lay::plugin, ui::plugin));
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, camera::plugin, lay::plugin, ui::plugin));
     if let Some(s) = script {
         app.add_plugins(play::Play(s));
     }

@@ -2,6 +2,7 @@
 //! mouse and the keyboard.
 
 use crate::camera::View;
+use crate::house::{Looks, stand, thing_at};
 use crate::kit::{self, Kit};
 use crate::streets::{self, Streets};
 use crate::train::{self, Yard};
@@ -11,7 +12,7 @@ use bevy::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use track::{End, Kind, Len, Own, Solid, skin};
-use world::{Clip, Command, Dab, Laid, On, Put, Way, to_track, to_world};
+use world::{Clip, Command, Dab, Laid, On, Put, Thing, Way, to_track, to_world};
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Lay>()
@@ -35,6 +36,8 @@ pub enum Tool {
     Paste,
     /// Shape and paint the land.
     Land,
+    /// Change a building.
+    House,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -81,6 +84,10 @@ pub struct Lay {
     /// Something is on its way from the toolbox, with the button held.
     pub carried: bool,
     pub brush: Brush,
+    /// The building that is open.
+    house: Option<u32>,
+    /// Things go exactly where the mouse is, and not beside a road.
+    free: bool,
     /// What a click would do.
     plan: Option<Command>,
     line: Option<Line>,
@@ -126,6 +133,8 @@ impl Default for Lay {
             hold: None,
             carried: false,
             brush: Brush { stroke: Stroke::Raise, radius: 25.0, force: 5.0, paint: world::Paint::Sand, level: 0.0, count: 0 },
+            house: None,
+            free: false,
             plan: None,
             line: None,
             drag: None,
@@ -155,6 +164,16 @@ impl Lay {
         if tool != Tool::Select {
             self.chosen.clear();
         }
+    }
+
+    /// Whether this is what a click puts down.
+    pub fn holds(&self, clip: &Arc<Clip>) -> bool {
+        self.tool == Tool::Paste && self.hold.as_ref().is_some_and(|h| Arc::ptr_eq(h, clip))
+    }
+
+    /// The building that is open to be changed.
+    pub fn house(&self) -> Option<u32> {
+        self.house.filter(|_| self.tool == Tool::House)
     }
 
     /// Whether what is laid next is a road.
@@ -218,6 +237,10 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>,
             KeyCode::KeyR => Ask::Turn(if shift { 15.0 } else { -15.0 }),
             KeyCode::KeyC => Ask::Close,
             KeyCode::KeyL => Ask::Connected,
+            KeyCode::KeyB => match lay.chosen.iter().next() {
+                Some(id) if lay.chosen.len() == 1 => Ask::Open(*id),
+                _ => continue,
+            },
             KeyCode::KeyT => Ask::Train(if yard.cars() > 0 { 0 } else { 3 }),
             _ => continue,
         };
@@ -262,6 +285,24 @@ fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
     best
 }
 
+/// Where a ray meets the surface of a road, for what stands on it. A bridge is
+/// nearer than the land under it.
+fn deck_at(town: &Town, ray: Ray3d) -> Option<DVec3> {
+    let (id, along) = piece_at(town, ray)?;
+    let solid = town.city.solved().piece(id).filter(|p| p.fields.is_road())?;
+    let near = to_track(ray.origin + *ray.direction * along);
+    let far = |p: &DVec3| p.distance_squared(near);
+    let high = solid.routes.iter().flat_map(|r| &r.spots).map(|s| s.p).min_by(|a, b| far(a).total_cmp(&far(b)))?.z + solid.fields.height;
+    let k = ((high * world::SCALE) as f32 - ray.origin.y) / ray.direction.y;
+    (k > 0.0).then(|| to_track(ray.origin + *ray.direction * k))
+}
+
+/// The piece of track or the thing under a ray, whichever is nearer.
+fn under(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
+    let (a, b) = (piece_at(town, ray), thing_at(town, ray));
+    a.into_iter().chain(b).min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, yard: Res<Yard>, cars: Res<Streets>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
     if *view != View::Sky {
@@ -271,6 +312,10 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
     let lay = &mut *lay;
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let command = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]);
+    lay.free = keys.any_pressed([KeyCode::AltLeft, KeyCode::AltRight]);
+    if lay.tool == Tool::House {
+        return;
+    }
     let ray = pointer.at.and_then(|at| Some((at, camera.viewport_to_world(eye, at).ok()?)));
     if buttons.just_released(MouseButton::Left) {
         let still = lay.down.take().zip(pointer.at).is_some_and(|(a, b)| a.distance(b) < 5.0);
@@ -294,11 +339,13 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
                 spots.any(|s| camera.world_to_viewport(eye, to_world(s)).is_ok_and(|v| f.contains(v)))
             };
             lay.chosen.extend(town.city.solved().pieces.iter().filter(|p| inside(p)).map(|p| p.id));
+            let inside = |t: &&Thing| camera.world_to_viewport(eye, stand(&town.city, t).translation).is_ok_and(|v| f.contains(v));
+            lay.chosen.extend(town.city.things().values().filter(inside).map(|t| t.id));
         } else if let Some((at, ray)) = ray.filter(|_| still) {
             match lay.tool {
                 Tool::Select => {
                     let car = train::hit(&yard, ray, &town);
-                    let piece = piece_at(&town, ray);
+                    let piece = under(&town, ray);
                     let auto = streets::hit(&cars, ray).filter(|a| car.is_none_or(|c| a.1 < c.1) && piece.is_none_or(|p| a.1 < p.1 + 1.0));
                     if let Some((id, _)) = auto.filter(|_| !shift && !command) {
                         *view = View::Auto { id, seat: 0, yaw: 0.0, pitch: 0.0 };
@@ -327,7 +374,7 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
                     None => _ = ask.write(Ask::Build),
                 },
                 Tool::Paste => _ = ask.write(Ask::Build),
-                Tool::Draw | Tool::Land => {}
+                Tool::Draw | Tool::Land | Tool::House => {}
             }
         }
         return;
@@ -353,7 +400,7 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
             Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None, Some(lay.is_road())), to: None, round: false, points: vec![p] }),
             Tool::Select if shift => lay.frame = Some(at),
             Tool::Select => {
-                let hit = piece_at(&town, ray).filter(|p| lay.chosen.contains(&p.0));
+                let hit = under(&town, ray).filter(|p| lay.chosen.contains(&p.0));
                 if let (Some(_), Some(from)) = (hit, place) {
                     let (part, middle) = town.city.copy(&lay.chosen);
                     lay.drag = Some(Drag { clip: Arc::new(Clip::new(part, town.city.track())), middle, from, moved: false });
@@ -382,7 +429,10 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
     let city = &town.city;
     let solved = city.solved();
     lay.end = lay.end.filter(|e| solved.open.contains(e));
-    lay.chosen.retain(|id| solved.piece(*id).is_some());
+    lay.chosen.retain(|id| city.has(*id));
+    if lay.house().is_some_and(|id| !city.has(id)) {
+        lay.take(Tool::Select);
+    }
     let place = || {
         let ray = camera.viewport_to_world(eye, pointer.at?).ok()?;
         city.ground().hit(ray.origin, *ray.direction).map(to_track)
@@ -390,10 +440,11 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
     let near = |but, road| pointer.at.and_then(|at| end_at(&town, camera, eye, at, but, road));
     lay.plan = match lay.tool {
         _ if *view != View::Sky => None,
-        Tool::Land => None,
+        Tool::Land | Tool::House => None,
         Tool::Select => lay.drag.as_ref().filter(|d| d.moved).and_then(|d| {
             let at = city.onto(d.middle + place()? - d.from);
-            let put = city.snap(&d.clip, at, 0.0, &lay.chosen, SNAP).unwrap_or(Put::Ground(at, 0.0));
+            let beside = || city.beside(&d.clip, at, &lay.chosen).filter(|_| !lay.free).map(|(at, yaw)| Put::Ground(at, yaw));
+            let put = city.snap(&d.clip, at, 0.0, &lay.chosen, SNAP).or_else(beside).unwrap_or(Put::Ground(at, 0.0));
             Some(Command::Move(lay.chosen.clone(), put))
         }),
         Tool::Draw => lay.line.as_ref().and_then(|l| {
@@ -426,8 +477,18 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
             let put = match near(None, None).filter(|to| fits(to) > 0) {
                 Some(to) => Put::Join { mine: *open.iter().filter(|e| clip.solved.is_road(e.0) == solved.is_road(to.0)).nth(lay.mine % fits(&to))?, to },
                 None => {
-                    let at = city.onto(place()?);
-                    city.snap(clip, at, lay.yaw, &BTreeSet::new(), SNAP).unwrap_or(Put::Ground(at, lay.yaw))
+                    let deck = || {
+                        let ray = camera.viewport_to_world(eye, pointer.at?).ok()?;
+                        let to = place().map_or(f32::MAX, |p| ray.origin.distance(to_world(p)));
+                        deck_at(&town, ray).filter(|p| ray.origin.distance(to_world(*p)) < to)
+                    };
+                    let stands = clip.part.pieces.is_empty();
+                    let at = city.onto(if stands { deck().or_else(place)? } else { place()? });
+                    {
+                        // Turned by hand, it stays like that.
+                        let beside = || city.beside(clip, at, &BTreeSet::new()).filter(|_| !lay.free && lay.yaw == 0.0).map(|(at, yaw)| Put::Ground(at, yaw));
+                        city.snap(clip, at, lay.yaw, &BTreeSet::new(), SNAP).or_else(beside)
+                    }.unwrap_or(Put::Ground(at, lay.yaw))
                 }
             };
             Some(Command::Place(Arc::new(clip.part.clone()), put))
@@ -441,7 +502,11 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
         let empty = || Err("Choose some pieces first.".to_string());
         let command = match a {
             Ask::Tool(t) => {
+                let house = lay.house();
                 lay.take(*t);
+                if *t == Tool::Select {
+                    lay.chosen.extend(house);
+                }
                 if *t == Tool::Join {
                     lay.end = None;
                 }
@@ -461,8 +526,34 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 let Some(p) = kit.prints.get(*i) else { continue };
                 lay.take(Tool::Paste);
                 lay.hold = Some(p.clip.clone());
+                // Beside a road, houses turn by themselves.
+                if p.clip.part.pieces.is_empty() {
+                    lay.yaw = 0.0;
+                }
                 continue;
             }
+            Ask::Stand(i) => {
+                let Some(s) = kit.stands.get(*i) else { continue };
+                lay.take(Tool::Paste);
+                (lay.hold, lay.yaw) = (Some(s.clip.clone()), 0.0);
+                continue;
+            }
+            Ask::Open(id) => {
+                if matches!(town.city.things().get(id), Some(Thing { what: world::What::House(_), .. })) {
+                    lay.take(Tool::House);
+                    (lay.house, lay.end) = (Some(*id), None);
+                } else {
+                    town.say(&time, "Only buildings can be opened.", true);
+                }
+                continue;
+            }
+            Ask::Rework(ids, look, stroke) => {
+                if let Err(e) = town.city.apply_in(Command::Rework(ids.iter().copied().collect(), look.clone()), stroke.map(|s| 1 << 43 | s)) {
+                    town.say(&time, e, true);
+                }
+                continue;
+            }
+            Ask::Turn(_) | Ask::Size(_) if lay.tool == Tool::House => continue,
             Ask::Like(id) => {
                 let Some(p) = town.city.track().piece(*id) else { continue };
                 // Shapes that belong to one place cannot be laid again.
@@ -529,7 +620,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
             }
             Ask::All => {
                 lay.take(Tool::Select);
-                lay.chosen = town.city.track().pieces.iter().map(|p| p.id).collect();
+                lay.chosen = town.city.track().pieces.iter().map(|p| p.id).chain(town.city.things().keys().copied()).collect();
                 continue;
             }
             Ask::Connected => {
@@ -539,7 +630,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
             Ask::Copy | Ask::Cut | Ask::Duplicate if lay.chosen.is_empty() => empty(),
             Ask::Copy | Ask::Cut | Ask::Duplicate => {
                 let clip = Arc::new(Clip::new(town.city.copy(&lay.chosen).0, town.city.track()));
-                let n = clip.part.pieces.len();
+                let n = clip.part.pieces.len() + clip.part.things.len();
                 if *a == Ask::Duplicate {
                     lay.take(Tool::Paste);
                     (lay.hold, lay.yaw) = (Some(clip), 0.0);
@@ -634,7 +725,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                     lay.end = next;
                     lay.mine = 0;
                 }
-                if (lays || places) && was_open && town.city.solved().open.is_empty() {
+                if (lays || places) && was_open && !new.is_empty() && town.city.solved().open.is_empty() {
                     if lay.tool != Tool::Paste {
                         lay.take(Tool::Select);
                     }
@@ -661,6 +752,8 @@ struct Ghost {
     marks: Vec<Entity>,
     /// A part that is moved as a whole.
     part: Option<(Arc<Clip>, Entity, Vec<Entity>)>,
+    /// The buildings and trees of that part.
+    stands: Vec<Entity>,
     fine: Option<bool>,
     /// Why it cannot be laid.
     why: Option<String>,
@@ -671,18 +764,20 @@ struct Tints {
     good: Handle<StandardMaterial>,
     bad: Handle<StandardMaterial>,
     chosen: Handle<StandardMaterial>,
+    /// For things that show their own colours.
+    house: [Handle<StandardMaterial>; 2],
 }
 
 fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>, mut gizmos: ResMut<GizmoConfigStore>) {
-    let mut tint = |r, g, b| materials.add(StandardMaterial { base_color: Color::srgba(r, g, b, 0.55), alpha_mode: AlphaMode::Blend, unlit: true, depth_bias: THROUGH, ..default() });
-    commands.insert_resource(Tints { good: tint(0.25, 0.6, 1.0), bad: tint(1.0, 0.25, 0.2), chosen: tint(1.0, 0.8, 0.2) });
+    let tint = |materials: &mut Assets<StandardMaterial>, r, g, b| materials.add(StandardMaterial { base_color: Color::srgba(r, g, b, 0.55), alpha_mode: AlphaMode::Blend, unlit: true, depth_bias: THROUGH, ..default() });
+    commands.insert_resource(Tints { good: tint(&mut materials, 0.25, 0.6, 1.0), bad: tint(&mut materials, 1.0, 0.25, 0.2), chosen: tint(&mut materials, 1.0, 0.8, 0.2), house: [Color::srgb(0.72, 0.87, 1.0), Color::srgb(1.0, 0.35, 0.3)].map(|c| materials.add(StandardMaterial { base_color: c, perceptual_roughness: 0.75, reflectance: 0.3, ..default() })) });
     let (config, _) = gizmos.config_mut::<DefaultGizmoConfigGroup>();
     config.line.width = 5.0;
     config.depth_bias = -1.0;
 }
 
 #[allow(clippy::too_many_arguments)]
-fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>, mut looks: Query<&mut MeshMaterial3d<StandardMaterial>>) {
+fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>, mut models: ResMut<Looks>, mut places: Query<&mut Transform>, mut looks: Query<&mut MeshMaterial3d<StandardMaterial>>) {
     let ghost = &mut *ghost;
     let changed = ghost.revision != town.city.laid();
     ghost.revision = town.city.laid();
@@ -717,17 +812,25 @@ fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghos
     };
     if ghost.part.as_ref().is_some_and(|g| part.is_none_or(|p| !Arc::ptr_eq(p.0, &g.0))) && let Some((_, e, _)) = ghost.part.take() {
         commands.entity(e).despawn();
+        ghost.stands.drain(..).for_each(|e| commands.entity(e).despawn());
     }
     if let Some((clip, put)) = part && let Some((at, yaw)) = town.city.place_of(clip, put) {
         let place = Transform::from_translation(to_world(at)).with_rotation(Quat::from_rotation_y((yaw as f32).to_radians()));
         let fine = town.city.takes(clip, at, yaw);
+        let there = |t: &Thing| stand(&town.city, &placed(t, at, yaw));
         match &ghost.part {
             Some((_, e, _)) => if let Ok(mut t) = places.get_mut(*e) { *t = place },
             None => {
                 let children: Vec<Entity> = clip.solved.pieces.iter().map(|p| commands.spawn(show(p, &tints.good)).id()).collect();
                 let e = commands.spawn((place, Visibility::default())).add_children(&children).id();
+                ghost.stands = clip.part.things.iter().map(|t| commands.spawn((Mesh3d(models.of(&t.what, &mut meshes)[0].clone()), MeshMaterial3d(tints.house[0].clone()), there(t))).id()).collect();
                 ghost.part = Some((clip.clone(), e, children));
                 ghost.fine = None;
+            }
+        }
+        for (t, e) in clip.part.things.iter().zip(&ghost.stands) {
+            if let Ok(mut now) = places.get_mut(*e) {
+                *now = there(t);
             }
         }
         if ghost.fine != Some(fine.is_ok()) && let Some((_, _, children)) = &ghost.part {
@@ -737,6 +840,12 @@ fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghos
                 match looks.get_mut(*c) {
                     Ok(mut m) => m.0 = tint.clone(),
                     // They only exist from the next frame on.
+                    Err(_) => all = false,
+                }
+            }
+            for e in &ghost.stands {
+                match looks.get_mut(*e) {
+                    Ok(mut m) => m.0 = tints.house[fine.is_err() as usize].clone(),
                     Err(_) => all = false,
                 }
             }
@@ -752,6 +861,11 @@ fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghos
         }
         ghost.why = why;
     }
+}
+
+/// Something of a part where it would stand.
+fn placed(t: &Thing, at: DVec3, yaw: f64) -> Thing {
+    Thing { at: (at + track::turn(t.at, yaw)).with_z(0.0), yaw: t.yaw + yaw, ..t.clone() }
 }
 
 /// Shows the open ends, where the next piece goes, and how junctions are set.

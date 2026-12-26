@@ -5,7 +5,8 @@ use bevy::math::DVec3;
 use std::sync::Arc;
 use track::ways::Form;
 use track::{Fields, Fork, Kind, Len, Own, Piece, Sides, Solved, Track};
-use world::{Blueprint, Clip};
+use world::build::{Part, Piece as Bit, Place, ready};
+use world::{Blueprint, Clip, Design, Prop, Thing, What};
 
 /// The first three are what track is made of if nothing else is chosen.
 pub const PALETTE: [(&str, [f32; 3]); 15] = [
@@ -70,9 +71,21 @@ pub struct Print {
     pub lines: Lines,
 }
 
+/// Something ready to be put on the land.
+pub struct Stand {
+    pub name: String,
+    pub shelf: &'static str,
+    pub clip: Arc<Clip>,
+    pub lines: Lines,
+}
+
+/// The shelves for those.
+pub const SHELVES: [&str; 4] = ["Homes", "More buildings", "Trees and plants", "Street"];
+
 #[derive(Resource)]
 pub struct Kit {
     pub items: Vec<Item>,
+    pub stands: Vec<Stand>,
     pub prints: Vec<Print>,
 }
 
@@ -130,7 +143,21 @@ impl Kit {
             t.pieces.push(Piece { id: 1, kind: kind.clone(), on: None, at: DVec3::ZERO, yaw: 0.0, own: own.clone() });
             Item { name: name.into(), group, kind, own, lines: lines(&t.solve(), high) }
         };
-        Self { items: items.into_iter().map(one).collect(), prints: vec![] }
+        let stand = |shelf: &'static str, what: What| {
+            let t = Thing { id: 1, what, at: DVec3::ZERO, yaw: 0.0 };
+            let lines = match &t.what { What::House(d) => front(d), What::Prop(p) => sketch(*p) };
+            Stand { name: t.name().into(), shelf, lines, clip: Arc::new(Clip::new(Blueprint { things: vec![t], ..default() }, track)) }
+        };
+        let [homes, others] = ready();
+        // Something to begin with.
+        let mut empty = Design::default();
+        empty.name = "Empty floor".into();
+        for (x, y) in (-2..2).flat_map(|x| (-2..2).map(move |y| (x, y))) {
+            empty.put(Part { piece: Bit::Floor, at: [x, y, 0], turn: 0, color: 2, trim: 0 });
+        }
+        let mut stands: Vec<Stand> = homes.into_iter().map(|d| (SHELVES[0], d)).chain(others.into_iter().chain([empty]).map(|d| (SHELVES[1], d))).map(|(s, d)| stand(s, What::House(Arc::new(d)))).collect();
+        stands.extend(Prop::ALL.map(|p| stand(SHELVES[if p.of_street() || p == Prop::Fountain { 3 } else { 2 }], What::Prop(p))));
+        Self { items: items.into_iter().map(one).collect(), stands, prints: vec![] }
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
@@ -140,7 +167,7 @@ impl Kit {
     /// Adds a blueprint, or puts it in the place of one with the same name.
     pub fn keep(&mut self, name: &str, part: Blueprint, like: &Track) {
         let clip = Clip::new(part, like);
-        let print = Print { name: name.into(), lines: lines(&clip.solved, false), clip: Arc::new(clip) };
+        let print = Print { name: name.into(), lines: look(&clip), clip: Arc::new(clip) };
         self.prints.retain(|p| p.name != name);
         self.prints.push(print);
         self.prints.sort_by_key(|p| p.name.to_lowercase());
@@ -162,9 +189,78 @@ pub fn grow(kind: &mut Kind, own: &Own, base: &Fields, unit: f64) {
     }
 }
 
+/// A picture of a blueprint: a single building from its front, and everything
+/// else from above.
+fn look(clip: &Clip) -> Lines {
+    if let ([], [t]) = (&clip.part.pieces[..], &clip.part.things[..]) {
+        return match &t.what { What::House(d) => front(d), What::Prop(p) => sketch(*p) };
+    }
+    let around = |t: &Thing| {
+        let c = t.corners();
+        [0, 1, 2, 3, 0].map(|i| [c[i].x, -c[i].y]).to_vec()
+    };
+    let mut all = drawn(&clip.solved, false);
+    all.extend(clip.part.things.iter().map(around));
+    fit(all)
+}
+
+/// A building from its front: its walls, what is in them, and its roof.
+fn front(d: &Design) -> Lines {
+    let [low, high] = d.around();
+    let edge = |p: &&Part| p.piece.place() == Place::Edge && p.turn.is_multiple_of(2);
+    let first = d.parts().iter().filter(edge).map(|p| p.at[1]).min().unwrap_or(0);
+    let square = |x: [f64; 2], z: [f64; 2]| vec![[x[0], -z[0]], [x[0], -z[1]], [x[1], -z[1]], [x[1], -z[0]], [x[0], -z[0]]];
+    let top = d.parts().iter().filter(|p| p.piece.place() == Place::Edge).map(|p| p.around()[1].z).fold(0.3, f64::max);
+    let mut out = vec![square([low.x, high.x], [0.0, top])];
+    for p in d.parts().iter().filter(edge).filter(|p| p.at[1] <= first + 2) {
+        let [a, b] = p.around();
+        let z = match p.piece {
+            Bit::Window | Bit::Shop => [0.9, 2.2],
+            Bit::Door | Bit::Gate => [0.0, 2.2],
+            _ => continue,
+        };
+        let by = if p.piece == Bit::Gate || p.piece == Bit::Shop { 0.2 } else { 0.55 };
+        out.push(square([a.x + by, b.x - by], z.map(|z| z + a.z)));
+    }
+    let roof = d.parts().iter().filter(|p| matches!(p.piece, Bit::Hip | Bit::Gable) && p.around()[0].z >= top - 0.1).max_by_key(|p| p.at[2]);
+    if let Some(r) = roof {
+        let (mid, up) = ((low.x + high.x) / 2.0, (high.x - low.x).min(high.y - low.y) * 0.36);
+        let ridge = match (r.piece, r.turn % 2) {
+            (Bit::Gable, 0) => [low.x, high.x],
+            (Bit::Gable, _) => [mid, mid],
+            _ => [(low.x + up).min(mid), (high.x - up).max(mid)],
+        };
+        out.push(vec![[low.x - 0.4, -top], [ridge[0], -top - up], [ridge[1], -top - up], [high.x + 0.4, -top]]);
+    }
+    fit(out)
+}
+
+/// A small drawing of something along the street.
+fn sketch(p: Prop) -> Lines {
+    let ring = |x: f64, y: f64, a: f64, b: f64| (0..=16).map(|i| (i as f64 / 16.0 * std::f64::consts::TAU).sin_cos()).map(|(s, c)| [x + a * c, y + b * s]).collect::<Vec<_>>();
+    fit(match p {
+        Prop::Oak => vec![vec![[0.0, 8.0], [0.0, 4.5]], ring(0.0, 2.5, 2.6, 2.4)],
+        Prop::Birch => vec![vec![[0.0, 9.0], [0.0, 5.0]], ring(0.0, 3.0, 1.6, 3.0)],
+        Prop::Pine => vec![vec![[0.0, 9.0], [0.0, 7.5]], vec![[-2.0, 7.5], [0.0, 3.0], [2.0, 7.5], [-2.0, 7.5]], vec![[-1.5, 4.2], [0.0, 0.0], [1.5, 4.2]]],
+        Prop::Bush => vec![ring(0.0, 0.0, 1.2, 0.9), vec![[-1.6, 0.9], [1.6, 0.9]]],
+        Prop::Flowers => vec![ring(-1.0, 0.0, 0.4, 0.4), ring(1.0, 0.0, 0.4, 0.4), vec![[-1.0, 0.4], [-1.0, 1.6]], vec![[1.0, 0.4], [1.0, 1.6]], vec![[-2.0, 1.6], [2.0, 1.6]]],
+        Prop::Rock => vec![vec![[-1.5, 1.0], [-1.1, 0.0], [0.0, -0.4], [1.2, 0.2], [1.6, 1.0], [-1.5, 1.0]]],
+        Prop::Lamp => vec![vec![[0.0, 5.0], [0.0, 0.0], [1.6, -0.2]], vec![[1.1, 0.0], [2.1, 0.0]]],
+        Prop::Bench => vec![vec![[-2.0, 0.0], [2.0, 0.0]], vec![[-2.0, -1.0], [2.0, -1.0]], vec![[-1.6, -1.0], [-1.6, 1.0]], vec![[1.6, -1.0], [1.6, 1.0]]],
+        Prop::Bin => vec![vec![[-0.8, 0.0], [-0.6, 2.0], [0.6, 2.0], [0.8, 0.0]], vec![[-1.0, 0.0], [1.0, 0.0]]],
+        Prop::Sign => vec![ring(0.0, 0.0, 0.9, 0.9), vec![[0.0, 0.9], [0.0, 4.0]]],
+        Prop::Shelter => vec![vec![[-2.4, 0.0], [2.4, 0.0]], vec![[-2.0, 0.0], [-2.0, 2.6]], vec![[2.0, 0.0], [2.0, 2.6]], vec![[-1.4, 1.9], [1.4, 1.9]]],
+        Prop::Fountain => vec![vec![[-2.4, 1.0], [-2.0, 2.0], [2.0, 2.0], [2.4, 1.0], [-2.4, 1.0]], vec![[0.0, 1.0], [0.0, -1.0]], vec![[-1.4, 0.3], [-0.9, -0.9], [0.0, -1.0], [0.9, -0.9], [1.4, 0.3]]],
+    })
+}
+
 /// A picture of track: from above, or from the side. Platforms are short
 /// lines of their own.
 fn lines(solved: &Solved, side: bool) -> Lines {
+    fit(drawn(solved, side))
+}
+
+fn drawn(solved: &Solved, side: bool) -> Vec<Vec<[f64; 2]>> {
     let mut out: Vec<Vec<[f64; 2]>> = vec![];
     let see = |p: DVec3| if side { [p.x, -p.z * 4.0] } else { [p.x, -p.y] };
     for p in &solved.pieces {
@@ -185,6 +281,11 @@ fn lines(solved: &Solved, side: bool) -> Lines {
             }
         }
     }
+    out
+}
+
+/// As large as a picture can be.
+fn fit(out: Vec<Vec<[f64; 2]>>) -> Lines {
     let all = || out.iter().flatten();
     let (mut low, mut high) = ([f64::MAX; 2], [f64::MIN; 2]);
     for p in all() {
@@ -222,6 +323,11 @@ mod tests {
                 c.apply(Command::Lay(vec![Laid::new(kind, own, On::Ground(high, 0.0))])).unwrap_or_else(|e| panic!("wide {}: {e}", i.name));
             }
             assert_eq!(kit.items.iter().filter(|j| j.name == i.name).count(), 1);
+        }
+        for s in &kit.stands {
+            assert!(SHELVES.contains(&s.shelf) && !s.lines.is_empty() && s.lines.iter().flatten().flatten().all(|v| v.abs() <= 1.0001), "{}", s.name);
+            City::default().apply(Command::Place(Arc::new(s.clip.part.clone()), world::Put::Ground(DVec3::ZERO, 45.0))).unwrap();
+            assert_eq!(kit.stands.iter().filter(|j| j.name == s.name).count() + kit.items.iter().filter(|i| i.name == s.name).count(), 1);
         }
     }
 }

@@ -4,6 +4,7 @@ use crate::camera::View;
 use crate::files::{Folder, Shelf, proper};
 use crate::kit::{self, Group, Kit, Lines};
 use crate::lay::{Lay, RADIUS, Stroke, Tool};
+use crate::site::{self, Site, Work};
 use crate::rails::Survey;
 use crate::streets::{Streets, seats};
 use crate::train::{self, Yard};
@@ -13,7 +14,10 @@ use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use egui::{Align2, Color32, RichText};
+use std::sync::Arc;
 use track::{Fields, Kind, Len, Own, Piece};
+use world::build::{HIGH, PAINTS, Piece as Bit};
+use world::{Thing, What};
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Marks>().add_systems(EguiPrimaryContextPass, panels);
@@ -24,7 +28,11 @@ const NEWS: f32 = 5.0;
 
 /// Where buttons are, for scripts that play the game.
 #[derive(Resource, Default)]
-pub struct Marks(pub HashMap<String, Vec2>);
+pub struct Marks {
+    pub at: HashMap<String, Vec2>,
+    /// What a script looks for. It is scrolled into view.
+    pub wanted: Option<String>,
+}
 
 /// What the panels remember between frames.
 #[derive(Default)]
@@ -63,9 +71,12 @@ impl Hand<'_> {
         // What is scrolled out of sight cannot be clicked.
         let c = r.rect.center();
         if !r.interact_rect.contains(c) {
+            if self.marks.wanted.as_deref() == Some(name) {
+                r.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
+            }
             return;
         }
-        self.marks.0.insert(name.into(), Vec2::new(c.x, c.y));
+        self.marks.at.insert(name.into(), Vec2::new(c.x, c.y));
     }
 
     fn button(&mut self, ui: &mut egui::Ui, on: bool, text: &str, tip: &str) -> bool {
@@ -82,9 +93,12 @@ impl Hand<'_> {
     }
 }
 
-fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard: ResMut<Yard>, mut ask: MessageWriter<Ask>, mut memory: Local<Memory>, mut marks: ResMut<Marks>) -> Result {
+#[allow(clippy::too_many_arguments)]
+fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard: ResMut<Yard>, mut site: ResMut<Site>, mut ask: MessageWriter<Ask>, mut memory: Local<Memory>, mut marks: ResMut<Marks>) -> Result {
     let ctx = contexts.ctx_mut()?;
-    marks.0.clear();
+    marks.at.clear();
+    let wanted = marks.wanted.clone().unwrap_or_default();
+    ctx.data_mut(|d| d.insert_temp(egui::Id::new("wanted"), wanted));
     let mut hand = Hand { asked: vec![], marks: &mut marks };
     let memory = &mut *memory;
     let town = &seen.town;
@@ -99,6 +113,8 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
     } else {
         toolbox(ctx, memory, &seen, &mut lay, &mut yard, &mut hand);
         editor(ctx, memory, town, &mut lay, &mut hand);
+        things(ctx, memory, town, &lay, &mut hand);
+        building(ctx, memory, town, &lay, &mut site, &mut hand);
         if lay.tool == Tool::Land {
             land(ctx, memory, town, &mut lay, &mut hand);
         }
@@ -110,10 +126,10 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
         if !notes.is_empty() {
             egui::Window::new("Good to know").anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0]).resizable(false).default_width(260.0).show(ctx, |ui| {
                 for n in notes.iter().take(4) {
-                    let name = n.piece.and_then(|id| town.city.track().piece(id)).map(|p| format!("{}: ", town.city.track().name(p)));
+                    let name = n.piece.and_then(|id| town.city.track().piece(id).map(|p| town.city.track().name(p)).or_else(|| Some(town.city.things().get(&id)?.name().into()))).map(|n| format!("{n}: "));
                     if ui.add(egui::Label::new(format!("{}{}", name.unwrap_or_default(), n.text)).sense(egui::Sense::click())).on_hover_text("Click to choose it").clicked() {
-                        lay.chosen = n.piece.into_iter().collect();
                         hand.asked.push(Ask::Tool(Tool::Select));
+                        lay.chosen = n.piece.into_iter().collect();
                     }
                 }
                 if notes.len() > 4 {
@@ -134,7 +150,7 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
         });
     }
     for (name, at) in ctx.data_mut(|d| d.remove_temp::<Vec<(String, egui::Pos2)>>(egui::Id::new("marks"))).unwrap_or_default() {
-        hand.marks.0.insert(name, Vec2::new(at.x, at.y));
+        hand.marks.at.insert(name, Vec2::new(at.x, at.y));
     }
     ask.write_batch(hand.asked);
     Ok(())
@@ -143,12 +159,13 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
 fn help(ctx: &egui::Context, lay: &Lay) {
     egui::Window::new("Help").anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).title_bar(false).resizable(false).show(ctx, |ui| {
         ui.label(match lay.tool {
-            Tool::Select if lay.chosen.is_empty() => "Click a piece to choose it, or a train or a car to ride in it. Shift and drag draws a frame.",
+            Tool::Select if lay.chosen.is_empty() => "Click something to choose it, or a train or a car to ride in it. Shift and drag draws a frame.",
             Tool::Select => "Drag to move it. R: turn. L: everything connected. Shift and click: one more or less.",
             Tool::Draw if lay.is_road() => "Hold the mouse button and draw a road. Begin or finish at an arrow to join one there.",
             Tool::Draw => "Hold the mouse button and draw. Begin or finish at an arrow to join track there.",
             Tool::Join => "Click one arrow and then another one.",
-            Tool::Paste => "Click to put it down, as often as you like. R: turn, or use its next end. Esc: done.",
+            Tool::Paste => "Click to put it down, as often as you like. R: turn, or use its next end. Alt: exactly here. Esc: done.",
+            Tool::House => "Click or drag on the grid, or on parts of the building. [ and ]: other storey. R: turn. Esc: done.",
             Tool::Land => "Hold the mouse button to shape the land. [ and ]: smaller and larger brush. Esc: done.",
             Tool::Piece if lay.end.is_some() => "Click or press Enter to lay the blue piece. R: use its next end. N: begin somewhere else.",
             Tool::Piece => "Click where the track should begin. R: turn it.",
@@ -196,7 +213,7 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
             }
         });
         let mut leave = |hand: &mut Hand, ask: Ask, cities: &mut bool| {
-            if changed && !town.city.track().pieces.is_empty() {
+            if changed && !(town.city.track().pieces.is_empty() && town.city.things().is_empty()) {
                 memory.sure = Some(("This city has changes that are not saved. Leave it?".into(), ask));
             } else {
                 hand.asked.push(ask);
@@ -367,12 +384,26 @@ fn toolbox(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, lay: &mut Lay,
                     }
                 });
             }
+            for name in kit::SHELVES {
+                let stands: Vec<_> = seen.kit.stands.iter().enumerate().filter(|(_, s)| s.shelf == name && fits(&s.name)).collect();
+                if stands.is_empty() {
+                    continue;
+                }
+                any = true;
+                shelf(ui, name, &find, |ui| {
+                    for (i, s) in stands {
+                        let r = picture(ui, &s.name, &s.lines, lay.holds(&s.clip));
+                        hand.mark(&s.name, &r);
+                        choose(&r, lay, hand, Ask::Stand(i));
+                    }
+                });
+            }
             let prints: Vec<_> = seen.kit.prints.iter().enumerate().filter(|(_, p)| fits(&p.name)).collect();
             if !prints.is_empty() {
                 any = true;
                 shelf(ui, "My blueprints", &find, |ui| {
                     for (i, p) in prints {
-                        let r = picture(ui, &p.name, &p.lines, false);
+                        let r = picture(ui, &p.name, &p.lines, lay.holds(&p.clip));
                         hand.mark(&p.name, &r);
                         choose(&r, lay, hand, Ask::Print(i));
                     }
@@ -494,6 +525,8 @@ fn drive(ui: &mut egui::Ui, yard: &Yard, town: &Town, hand: &mut Hand) {
 fn mark(ui: &egui::Ui, name: String, r: &egui::Response) {
     if r.interact_rect.contains(r.rect.center()) {
         ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<(String, egui::Pos2)>>(egui::Id::new("marks")).push((name, r.rect.center())));
+    } else if ui.data(|d| d.get_temp::<String>(egui::Id::new("wanted"))).is_some_and(|w| w == name) {
+        r.scroll_to_me_animation(Some(egui::Align::Center), egui::style::ScrollAnimation::none());
     }
 }
 
@@ -812,25 +845,135 @@ fn editor(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &mut Lay, 
                 }
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
-                    hand.ask(ui, true, "Copy", "Cmd C", Ask::Copy);
-                    hand.ask(ui, true, "Cut", "Cmd X", Ask::Cut);
-                    hand.ask(ui, true, "Duplicate", "Cmd D", Ask::Duplicate);
-                    hand.ask(ui, true, "Turn", "Key R", Ask::Turn(-15.0));
-                    hand.ask(ui, true, "Remove", "Delete", Ask::Remove);
+                    copies(ui, hand);
                     hand.ask(ui, true, "All connected", "Key L", Ask::Connected);
                     if chosen.len() == 1 {
                         hand.ask(ui, true, "Lay more like it", "", Ask::Like(first.id));
                     }
                 });
-                ui.horizontal(|ui| {
-                    let r = ui.add(egui::TextEdit::singleline(&mut memory.print).hint_text("Name of a blueprint").desired_width(150.0));
-                    hand.mark("Blueprint", &r);
-                    if hand.button(ui, !memory.print.trim().is_empty(), "Keep", "Puts a copy into your toolbox") {
-                        hand.asked.push(Ask::Keep(std::mem::take(&mut memory.print)));
-                    }
-                });
+                keep(ui, memory, hand);
             }
         });
+    });
+}
+
+fn copies(ui: &mut egui::Ui, hand: &mut Hand) {
+    hand.ask(ui, true, "Copy", "Cmd C", Ask::Copy);
+    hand.ask(ui, true, "Cut", "Cmd X", Ask::Cut);
+    hand.ask(ui, true, "Duplicate", "Cmd D", Ask::Duplicate);
+    hand.ask(ui, true, "Turn", "Key R", Ask::Turn(-15.0));
+    hand.ask(ui, true, "Remove", "Delete", Ask::Remove);
+}
+
+fn keep(ui: &mut egui::Ui, memory: &mut Memory, hand: &mut Hand) {
+    ui.horizontal(|ui| {
+        let r = ui.add(egui::TextEdit::singleline(&mut memory.print).hint_text("Name of a blueprint").desired_width(150.0));
+        hand.mark("Blueprint", &r);
+        if hand.button(ui, !memory.print.trim().is_empty(), "Keep", "Puts a copy into your toolbox") {
+            hand.asked.push(Ask::Keep(std::mem::take(&mut memory.print)));
+        }
+    });
+}
+
+/// The window for buildings, trees and the like that are chosen. With track
+/// among them, the track editor has the same buttons.
+fn things(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &Lay, hand: &mut Hand) {
+    let chosen: Vec<&Thing> = lay.chosen.iter().filter_map(|id| town.city.things().get(id)).collect();
+    if chosen.is_empty() || chosen.len() < lay.chosen.len() {
+        return;
+    }
+    egui::Window::new("Chosen").default_pos([ctx.content_rect().right() - 312.0, 12.0]).default_width(290.0).resizable(false).show(ctx, |ui| {
+        ui.label(RichText::new(if let [t] = chosen[..] { t.name().to_string() } else { format!("{} things", chosen.len()) }).strong());
+        if let [Thing { id, what: What::House(d), .. }] = chosen[..] {
+            ui.label(format!("{} storeys, {} parts", site::storeys(d), d.parts().len()));
+            hand.ask(ui, true, "Change this building", "Opens the building editor. Key B", Ask::Open(*id));
+        }
+        ui.separator();
+        ui.horizontal_wrapped(|ui| copies(ui, hand));
+        keep(ui, memory, hand);
+    });
+}
+
+/// A row of colours for buildings.
+fn paints(ui: &mut egui::Ui, label: &str, now: &mut u8) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+        ui.add_sized([48.0, 16.0], egui::Label::new(label));
+        for (i, (name, [r, g, b])) in PAINTS.iter().enumerate() {
+            let (rect, c) = ui.allocate_exact_size(egui::vec2(24.0, 18.0), egui::Sense::click());
+            ui.painter().rect_filled(rect, 2.0, Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8));
+            if *now as usize == i {
+                ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
+            }
+            mark(ui, format!("{label} {name}"), &c);
+            if c.on_hover_text(*name).clicked() {
+                *now = i as u8;
+            }
+        }
+    });
+}
+
+/// The building editor.
+fn building(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &Lay, site: &mut Site, hand: &mut Hand) {
+    let Some((t, d)) = site::open(town, lay) else { return };
+    egui::Window::new("Building editor").default_pos([ctx.content_rect().right() - 312.0, 12.0]).default_width(290.0).resizable(false).show(ctx, |ui| {
+        let mut name = d.name.clone();
+        ui.horizontal(|ui| {
+            ui.label("Name");
+            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(200.0).char_limit(40));
+            hand.mark("Building name", &r);
+        });
+        let same = site::alike(town, d);
+        if name != d.name {
+            let mut new = (**d).clone();
+            new.name = name;
+            hand.asked.push(Ask::Rework(if site.all { same.clone() } else { vec![t.id] }, Arc::new(new), Some(memory.stroke)));
+        }
+        ui.horizontal(|ui| {
+            ui.label("Storey");
+            hand.ask(ui, site.level > 0, "Down", "Key [", Ask::Size(0.8));
+            ui.label(RichText::new(format!("{} of {}", site.level + 1, site::storeys(d).max(site.level + 1))).strong());
+            hand.ask(ui, site.level + 1 < HIGH, "Up", "Key ]", Ask::Size(1.25));
+            let r = ui.checkbox(&mut site.roofs, "Show its roof");
+            hand.mark("Show its roof", &r);
+        });
+        ui.label(RichText::new("What is above this storey is hidden while you work.").weak());
+        ui.separator();
+        ui.horizontal_wrapped(|ui| {
+            for (w, name, tip) in [(Work::Room, "Room", "Drag from one corner to the other: a floor with walls around it"), (Work::Take, "Take away", "Click or drag over parts"), (Work::Paint, "Paint", "Gives parts the two colours below")] {
+                let r = ui.selectable_value(&mut site.work, w, RichText::new(name).strong()).on_hover_text(tip);
+                hand.mark(name, &r);
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            for p in Bit::ALL {
+                let r = ui.selectable_value(&mut site.work, Work::Put(p), p.name());
+                hand.mark(&format!("Part {}", p.name()), &r);
+            }
+        });
+        if matches!(site.work, Work::Put(Bit::Stairs | Bit::Gable)) {
+            ui.horizontal(|ui| {
+                hand.ask(ui, true, "Turn", "Key R", Ask::Turn(-15.0));
+                ui.label(match (site.work, site.turn) {
+                    (Work::Put(Bit::Gable), t) => if t % 2 == 0 { "The ridge goes along the front." } else { "The ridge goes from front to back." },
+                    (_, 0) => "Up to the back.",
+                    (_, 1) => "Up to the left.",
+                    (_, 2) => "Up to the front.",
+                    _ => "Up to the right.",
+                });
+            });
+        }
+        ui.separator();
+        paints(ui, "Colour", &mut site.color);
+        paints(ui, "Trim", &mut site.trim);
+        ui.label(RichText::new("Trim is for frames, doors, and walls under a gable roof.").weak());
+        ui.separator();
+        if same.len() > 1 {
+            let r = ui.checkbox(&mut site.all, format!("Change all {} that look the same", same.len()));
+            hand.mark("Change all", &r);
+        }
+        keep(ui, memory, hand);
+        hand.ask(ui, true, "Done", "Esc", Ask::Tool(Tool::Select));
     });
 }
 
