@@ -1,7 +1,7 @@
 //! What track looks like: triangles for a piece and for the pillars under it.
 //! Light enough for a whole city, and not meant to be printed.
 
-use crate::{Fields, Post, Section, Solid, Spot, size};
+use crate::{Fields, Kind, Post, Section, Sides, Solid, Spot, size};
 use glam::{DVec2, DVec3, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -10,6 +10,12 @@ pub enum Part {
     Rail,
     Tie,
     Pillar,
+    Platform,
+    /// The edge of a platform, and the posts of its roof.
+    Trim,
+    Roof,
+    /// What a buffer stop is painted with.
+    Stop,
 }
 
 /// Triangles in millimetres, as seen from `from`.
@@ -109,7 +115,56 @@ pub fn piece(solid: &Solid) -> Skin {
             }
         }
     }
+    let Some(r) = solid.routes.first().filter(|r| r.spots.len() > 1) else { return out };
+    match &solid.kind {
+        Kind::Station { sides, platform, .. } => {
+            for k in [(*sides != Sides::Right).then_some(1.0), (*sides != Sides::Left).then_some(-1.0)].into_iter().flatten() {
+                out.platform(r, f, k, *platform);
+            }
+        }
+        Kind::Buffer { .. } => {
+            for x in f.lanes_at() {
+                let s = r.spot(r.length() - 5.0);
+                for y in [x - side, x + side] {
+                    out.block(&s, 1.5, &rect([y - 1.5, y + 1.5], [foot, top + 9.0]), Part::Trim);
+                }
+                let front = Spot { p: s.p - s.t * 2.5, ..s };
+                out.block(&front, 1.2, &rect([x - side - 5.0, x + side + 5.0], [top + 5.0, top + 10.0]), Part::Stop);
+            }
+        }
+        _ => {}
+    }
     out
+}
+
+/// How far a platform stays away from the middle of the track, and how high it
+/// is over the rails.
+const PLATFORM: [f64; 2] = [16.0, 6.5];
+
+impl Skin {
+    /// A platform on one side, with a roof over the middle of it.
+    fn platform(&mut self, r: &crate::Route, f: &Fields, k: f64, wide: f64) {
+        let near = (f.half() - f.width / 2.0 + PLATFORM[0]).max(f.half() - 2.0);
+        let y = size::running(f) + PLATFORM[1];
+        let l = r.length();
+        let across = |a: f64, b: f64, low: f64, high: f64| {
+            let (a, b) = (k * (near + a), k * (near + b));
+            rect([a.min(b), a.max(b)], [low, high])
+        };
+        let long = |s: &mut Self, from: f64, to: f64, outline: &[DVec2], part: Part| s.sweep(&r.part(from, to), outline, part);
+        long(self, 0.0, l, &across(1.5, wide, 0.0, y), Part::Platform);
+        long(self, 0.0, l, &across(0.0, 1.5, 0.0, y + 0.3), Part::Trim);
+        if wide < 14.0 || l < 60.0 {
+            return;
+        }
+        let (from, to) = (l * 0.2, l * 0.8);
+        long(self, from, to, &across(3.0, wide - 1.0, y + 34.0, y + 36.5), Part::Roof);
+        let n = ((to - from) / 60.0).round().max(1.0) as usize;
+        for i in 0..=n {
+            let s = r.spot(from + 4.0 + (to - from - 8.0) * i as f64 / n as f64);
+            self.block(&s, 1.2, &across(wide * 0.6, wide * 0.6 + 2.4, y, y + 34.0), Part::Trim);
+        }
+    }
 }
 
 /// Pillars from the ground up to the track, so wide.
@@ -161,6 +216,22 @@ mod tests {
                 let n = (s.at[b] - s.at[a]).cross(s.at[c] - s.at[a]);
                 // Slivers have no direction worth checking.
                 assert!(n.length() < 1e-2 || n.normalize().dot(s.normals[a]) > 0.5, "{:?}: {n} {}", s.parts[a], s.normals[a]);
+            }
+        }
+    }
+
+    #[test]
+    fn stations_and_buffers_are_solid() {
+        let mut t = Track::new(System::Model);
+        let a = t.add(Kind::Station { length: Len::Units(2.0), sides: Sides::Both, platform: 40.0 }, None, DVec3::ZERO, 20.0);
+        t.add(Kind::Buffer { length: Len::Units(0.25) }, Some(Attach { to: End(a, 1), mine: 0 }), DVec3::ZERO, 0.0);
+        let solved = t.solve();
+        for (p, part) in solved.pieces.iter().zip([Part::Roof, Part::Stop]) {
+            let s = piece(p);
+            assert!(s.parts.contains(&part));
+            for [a, b, c] in s.tris.iter().map(|t| t.map(|i| i as usize)) {
+                let n = (s.at[b] - s.at[a]).cross(s.at[c] - s.at[a]);
+                assert!(n.length() < 1e-2 || n.normalize().dot(s.normals[a]) > 0.5);
             }
         }
     }

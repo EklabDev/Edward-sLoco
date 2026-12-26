@@ -1,59 +1,72 @@
-//! Laying track with the mouse and the keyboard.
+//! The hand of the player: laying, choosing, moving and copying track with the
+//! mouse and the keyboard.
 
 use crate::camera::{View, ground};
+use crate::kit::Kit;
 use crate::train::{self, Yard};
 use crate::{Ask, Pointer, Step, Town, toy};
 use bevy::math::DVec3;
 use bevy::prelude::*;
-use track::{End, Kind, Len, Own, skin};
-use world::{Command, Laid, On, to_track, to_world};
+use std::collections::BTreeSet;
+use std::sync::Arc;
+use track::{End, Kind, Len, Own, Solid, skin};
+use world::{Clip, Command, Laid, On, Put, to_track, to_world};
 
 pub fn plugin(app: &mut App) {
-    app.init_resource::<Lay>().init_resource::<Ghost>().add_systems(Startup, setup).add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), arrows.in_set(Step::Look)));
+    app.init_resource::<Lay>()
+        .init_resource::<Ghost>()
+        .add_systems(Startup, setup)
+        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), arrows.in_set(Step::Look)));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Tool {
-    /// Look around and choose things.
+    /// Look around, choose things and move them.
     #[default]
-    Look,
-    Straight,
-    Left,
-    Right,
-    Up,
-    Down,
+    Select,
+    /// Lay the piece from the toolbox.
+    Piece,
     /// Draw track by hand.
     Draw,
+    /// Join two ends.
+    Join,
+    /// Put down copies.
+    Paste,
 }
 
-impl Tool {
-    pub fn lays_pieces(self) -> bool {
-        !matches!(self, Self::Look | Self::Draw)
-    }
-}
-
-/// How track is laid at the moment.
 #[derive(Resource)]
 pub struct Lay {
     pub tool: Tool,
-    /// In full pieces.
-    pub length: f64,
-    pub radius: f64,
-    pub angle: f64,
-    /// How much a slope climbs, in millimetres.
-    pub rise: f64,
+    /// What the toolbox gave, with everything that was set for it.
+    pub kind: Kind,
+    pub own: Own,
     /// The end where the next piece goes. None for a new track.
     pub end: Option<End>,
-    /// The direction of a piece that is not attached.
+    /// Which of its own ends goes there.
+    mine: usize,
+    /// The direction of what is not attached.
     yaw: f64,
-    /// A piece that was clicked.
-    pub chosen: Option<u32>,
-    /// What a click would lay.
-    plan: Vec<Laid>,
+    pub chosen: BTreeSet<u32>,
+    /// What was copied.
+    pub clip: Option<Arc<Clip>>,
+    /// What is being put down.
+    hold: Option<Arc<Clip>>,
+    /// Something is on its way from the toolbox, with the button held.
+    pub carried: bool,
+    /// What a click would do.
+    plan: Option<Command>,
     line: Option<Line>,
+    drag: Option<Drag>,
+    /// One corner of a frame around things to choose.
+    frame: Option<Vec2>,
     /// Where the mouse went down, if it is still there.
     down: Option<Vec2>,
+    /// Joining takes a search, so its answer is kept.
+    found: Option<Joint>,
 }
+
+/// Two ends, the revision of the city, and what joins them there.
+type Joint = (End, End, u64, Result<Vec<Laid>, String>);
 
 /// Track that is being drawn.
 struct Line {
@@ -63,56 +76,101 @@ struct Line {
     points: Vec<DVec3>,
 }
 
+/// Pieces that are being moved.
+struct Drag {
+    clip: Arc<Clip>,
+    middle: DVec3,
+    from: DVec3,
+    moved: bool,
+}
+
 impl Default for Lay {
     fn default() -> Self {
-        Self { tool: Tool::Look, length: 2.0, radius: 360.0, angle: 30.0, rise: 30.0, end: None, yaw: 0.0, chosen: None, plan: vec![], line: None, down: None }
+        Self {
+            tool: Tool::Select,
+            kind: Kind::Straight { length: Len::Units(2.0), rise: 0.0 },
+            own: Own::new(),
+            end: None,
+            mine: 0,
+            yaw: 0.0,
+            chosen: BTreeSet::new(),
+            clip: None,
+            hold: None,
+            carried: false,
+            plan: None,
+            line: None,
+            drag: None,
+            frame: None,
+            down: None,
+            found: None,
+        }
     }
 }
 
 impl Lay {
     /// Whether the left button moves the view.
-    pub fn grabs(&self) -> bool {
-        self.tool == Tool::Look
+    pub fn pans(&self) -> bool {
+        self.tool == Tool::Select && self.drag.is_none() && self.frame.is_none() && self.down.is_some()
     }
 
-    fn piece(&self) -> (Kind, Own) {
-        let slope = |rise: f64| Kind::Straight { length: Len::Units(self.length.max(2.0)), rise };
-        let bend = || Own::from_iter([("radius".to_string(), self.radius.into()), ("angle".to_string(), self.angle.into())]);
-        match self.tool {
-            Tool::Left => (Kind::Curve { left: true, rise: 0.0 }, bend()),
-            Tool::Right => (Kind::Curve { left: false, rise: 0.0 }, bend()),
-            Tool::Up => (slope(self.rise), Own::new()),
-            Tool::Down => (slope(-self.rise), Own::new()),
-            _ => (Kind::Straight { length: Len::Units(self.length), rise: 0.0 }, Own::new()),
+    /// For another city. What was copied can go there.
+    pub fn begin_again(&mut self) {
+        *self = Self { clip: self.clip.take(), ..default() };
+    }
+
+    fn take(&mut self, tool: Tool) {
+        (self.tool, self.line, self.drag, self.frame, self.mine) = (tool, None, None, None, 0);
+        if tool != Tool::Select {
+            self.chosen.clear();
         }
+    }
+
+    /// The frame from where it began to the mouse.
+    pub fn frame(&self, pointer: &Pointer) -> Option<Rect> {
+        Some(Rect::from_corners(self.frame?, pointer.at?))
     }
 }
 
-fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>, yard: Res<Yard>, mut ask: MessageWriter<Ask>) {
-    if !pointer.keys || keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]) {
+fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>, yard: Res<Yard>, kit: Res<Kit>, mut ask: MessageWriter<Ask>) {
+    if !pointer.keys {
         return;
     }
     let sky = *view == View::Sky;
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let command = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let item = |name: &str| kit.find(name).map_or(Ask::Tool(Tool::Select), Ask::Item);
     for k in keys.get_just_pressed() {
         let a = match k {
+            _ if command && !sky => continue,
+            KeyCode::KeyZ if command && shift => Ask::Redo,
+            KeyCode::KeyZ if command => Ask::Undo,
+            KeyCode::KeyY if command => Ask::Redo,
+            KeyCode::KeyC if command => Ask::Copy,
+            KeyCode::KeyX if command => Ask::Cut,
+            KeyCode::KeyV if command => Ask::Paste,
+            KeyCode::KeyD if command => Ask::Duplicate,
+            KeyCode::KeyA if command => Ask::All,
+            _ if command => continue,
             KeyCode::Space => Ask::Go,
+            KeyCode::KeyX => Ask::Switch(None),
             KeyCode::KeyF => if sky { Ask::Ride } else { Ask::Leave },
             KeyCode::KeyV => Ask::NextSeat,
             KeyCode::Escape if !sky => Ask::Leave,
             _ if !sky => continue,
-            KeyCode::Escape => Ask::Tool(Tool::Look),
-            KeyCode::Digit1 => Ask::Tool(Tool::Straight),
-            KeyCode::Digit2 => Ask::Tool(Tool::Left),
-            KeyCode::Digit3 => Ask::Tool(Tool::Right),
-            KeyCode::Digit4 => Ask::Tool(Tool::Up),
-            KeyCode::Digit5 => Ask::Tool(Tool::Down),
+            KeyCode::Escape => Ask::Tool(Tool::Select),
+            KeyCode::Digit1 => item("Straight"),
+            KeyCode::Digit2 => item("Curve left"),
+            KeyCode::Digit3 => item("Curve right"),
+            KeyCode::Digit4 => item("Slope up"),
+            KeyCode::Digit5 => item("Slope down"),
             KeyCode::Digit6 => Ask::Tool(Tool::Draw),
+            KeyCode::Digit7 => Ask::Tool(Tool::Join),
             KeyCode::Enter | KeyCode::NumpadEnter => Ask::Build,
             KeyCode::Backspace | KeyCode::Delete => Ask::Remove,
             KeyCode::KeyN => Ask::Elsewhere,
             KeyCode::KeyR => Ask::Turn(if shift { 15.0 } else { -15.0 }),
             KeyCode::KeyC => Ask::Close,
+            KeyCode::KeyL => Ask::Connected,
             KeyCode::KeyT => Ask::Train(if yard.cars() > 0 { 0 } else { 3 }),
             _ => continue,
         };
@@ -122,6 +180,8 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>,
 
 /// How near the mouse has to be to an end, in pixels.
 const NEAR: f32 = 34.0;
+/// How near an end has to be to another one to jump there, in millimetres.
+const SNAP: f64 = 90.0;
 
 /// The open end under the mouse.
 fn end_at(town: &Town, camera: &Camera, eye: &GlobalTransform, at: Vec2, but: Option<End>) -> Option<End> {
@@ -136,8 +196,14 @@ fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
     for p in &town.city.solved().pieces {
         let half = (p.fields.half() * world::SCALE) as f32;
         for r in &p.routes {
-            let n = (r.length() / 20.0).ceil() as usize;
-            for s in (0..=n).map(|i| r.spot(r.length() * i as f64 / n.max(1) as f64)) {
+            // Nothing of it can be nearer than this.
+            let l = r.length();
+            let mid = to_world(r.spot(l / 2.0).p) - ray.origin;
+            if mid.reject_from_normalized(*ray.direction).length() > half + (l * world::SCALE) as f32 {
+                continue;
+            }
+            let n = (l / 20.0).ceil() as usize;
+            for s in (0..=n).map(|i| r.spot(l * i as f64 / n.max(1) as f64)) {
                 let to = to_world(s.p) - ray.origin;
                 let along = to.dot(*ray.direction);
                 if along > 0.0 && (to - *ray.direction * along).length() < half && best.is_none_or(|b| along < b.1) {
@@ -150,40 +216,91 @@ fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mouse(buttons: Res<ButtonInput<MouseButton>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, yard: Res<Yard>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
+fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, yard: Res<Yard>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
     if *view != View::Sky {
         return;
     }
     let (camera, eye) = *camera;
+    let lay = &mut *lay;
+    let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
+    let command = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]);
     let ray = pointer.at.and_then(|at| Some((at, camera.viewport_to_world(eye, at).ok()?)));
     if buttons.just_released(MouseButton::Left) {
         let still = lay.down.take().zip(pointer.at).is_some_and(|(a, b)| a.distance(b) < 5.0);
-        if lay.tool == Tool::Draw && lay.line.is_some() {
+        let frame = lay.frame(&pointer);
+        lay.frame = None;
+        if lay.carried || lay.line.is_some() {
+            // Let go over the world. Over a panel, there is nothing to build.
+            if pointer.at.is_some() {
+                ask.write(Ask::Build);
+            }
+            return;
+        }
+        if lay.drag.as_ref().is_some_and(|d| d.moved) {
             ask.write(Ask::Build);
+            return;
+        }
+        lay.drag = None;
+        if let Some(f) = frame.filter(|_| !still) {
+            let inside = |p: &Arc<Solid>| {
+                let mut spots = p.routes.iter().flat_map(|r| [0.25, 0.5, 0.75].map(|k| r.spot(r.length() * k).p));
+                spots.any(|s| camera.world_to_viewport(eye, to_world(s)).is_ok_and(|v| f.contains(v)))
+            };
+            lay.chosen.extend(town.city.solved().pieces.iter().filter(|p| inside(p)).map(|p| p.id));
         } else if let Some((at, ray)) = ray.filter(|_| still) {
-            let car = train::hit(&yard, ray, &town);
-            let piece = piece_at(&town, ray);
-            match car {
-                Some((car, far)) if lay.tool == Tool::Look && piece.is_none_or(|p| far < p.1) => *view = View::Seat { car, seat: 0, yaw: 0.0, pitch: 0.0 },
-                _ if lay.tool == Tool::Look => lay.chosen = piece.map(|p| p.0),
-                _ => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now))) {
+            match lay.tool {
+                Tool::Select => {
+                    let car = train::hit(&yard, ray, &town);
+                    let piece = piece_at(&town, ray);
+                    match (car, piece.map(|p| p.0)) {
+                        (Some((car, far)), _) if !shift && !command && piece.is_none_or(|p| far < p.1) => *view = View::Seat { car, seat: 0, yaw: 0.0, pitch: 0.0 },
+                        (_, Some(id)) if command => lay.chosen.extend(town.city.connected(&[id].into())),
+                        (_, Some(id)) if shift => {
+                            if !lay.chosen.remove(&id) {
+                                lay.chosen.insert(id);
+                            }
+                        }
+                        (_, id) if !shift && !command => lay.chosen = id.into_iter().collect(),
+                        _ => {}
+                    }
+                }
+                Tool::Join => match (lay.end, end_at(&town, camera, eye, at, lay.end)) {
+                    (None, Some(e)) => lay.end = Some(e),
+                    (Some(_), Some(_)) => _ = ask.write(Ask::Build),
+                    _ => lay.end = None,
+                },
+                Tool::Piece => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now))) {
                     // On from there, instead of from where it was.
-                    Some(other) => lay.end = Some(other),
+                    Some(other) => (lay.end, lay.mine) = (Some(other), 0),
                     None => _ = ask.write(Ask::Build),
                 },
+                Tool::Paste => _ = ask.write(Ask::Build),
+                Tool::Draw => {}
             }
         }
         return;
     }
     let Some((at, ray)) = ray else { return };
-    let Some(place) = ground(ray).map(to_track) else { return };
-    if buttons.just_pressed(MouseButton::Left) {
+    let place = ground(ray).map(to_track);
+    if buttons.just_pressed(MouseButton::Left) && !lay.carried {
         lay.down = Some(at);
-        if lay.tool == Tool::Draw {
-            lay.line = Some(Line { from: end_at(&town, camera, eye, at, None), to: None, round: false, points: vec![place] });
+        match lay.tool {
+            Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None), to: None, round: false, points: vec![p] }),
+            Tool::Select if shift => lay.frame = Some(at),
+            Tool::Select => {
+                let hit = piece_at(&town, ray).filter(|p| lay.chosen.contains(&p.0));
+                if let (Some(_), Some(from)) = (hit, place) {
+                    let (part, middle) = town.city.copy(&lay.chosen);
+                    lay.drag = Some(Drag { clip: Arc::new(Clip::new(part, town.city.track())), middle, from, moved: false });
+                }
+            }
+            _ => {}
         }
     }
-    if let Some(line) = &mut lay.line {
+    if let Some(d) = &mut lay.drag {
+        d.moved |= lay.down.is_some_and(|b| b.distance(at) > 5.0);
+    }
+    if let (Some(line), Some(place)) = (&mut lay.line, place) {
         if line.points.last().is_none_or(|p| p.distance(place) > 12.0) {
             line.points.push(place);
         }
@@ -193,80 +310,238 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, pointer: Res<Pointer>, mut view
     }
 }
 
-/// Works out what a click would lay.
+/// Works out what a click would do.
 fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<View>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>) {
     let lay = &mut *lay;
     let (camera, eye) = *camera;
-    let solved = town.city.solved();
+    let city = &town.city;
+    let solved = city.solved();
     lay.end = lay.end.filter(|e| solved.open.contains(e));
-    lay.chosen = lay.chosen.filter(|id| solved.piece(*id).is_some());
+    lay.chosen.retain(|id| solved.piece(*id).is_some());
+    let place = || Some(to_track(ground(camera.viewport_to_world(eye, pointer.at?).ok()?)?).with_z(0.0));
+    let near = |but| pointer.at.and_then(|at| end_at(&town, camera, eye, at, but));
     lay.plan = match lay.tool {
-        _ if *view != View::Sky => vec![],
-        Tool::Look => vec![],
-        Tool::Draw => lay.line.as_ref().and_then(|l| world::stroke(&town.city, &l.points, l.from, l.to, l.round)).unwrap_or_default(),
-        _ => {
-            // A new track can also begin at an end under the mouse.
-            let near = || pointer.at.and_then(|at| end_at(&town, camera, eye, at, None));
-            let place = || Some(On::Ground(to_track(ground(camera.viewport_to_world(eye, pointer.at?).ok()?)?).with_z(0.0), lay.yaw));
-            let on = lay.end.or_else(near).map(On::End).or_else(place);
-            let (kind, own) = lay.piece();
-            on.map(|on| Laid { kind, own, on }).into_iter().collect()
+        _ if *view != View::Sky => None,
+        Tool::Select => lay.drag.as_ref().filter(|d| d.moved).and_then(|d| {
+            let at = d.middle + place()? - d.from;
+            let put = city.snap(&d.clip, at, 0.0, &lay.chosen, SNAP).unwrap_or(Put::Ground(at, 0.0));
+            Some(Command::Move(lay.chosen.clone(), put))
+        }),
+        Tool::Draw => lay.line.as_ref().and_then(|l| {
+            let mut made = world::stroke(city, &l.points, l.from, l.to, l.round)?;
+            // It looks like the track that it goes on from.
+            let own = l.from.or(l.to).and_then(|e| city.track().piece(e.0)).map(|p| world::city::looks(&p.own)).unwrap_or_default();
+            made.iter_mut().for_each(|m| m.own.extend(own.clone()));
+            Some(Command::Lay(made))
+        }),
+        Tool::Join => lay.end.and_then(|a| {
+            let Some(b) = near(Some(a)).filter(|b| b.0 != a.0) else {
+                lay.found = None;
+                return None;
+            };
+            if lay.found.as_ref().is_none_or(|f| (f.0, f.1, f.2) != (a, b, city.revision())) {
+                lay.found = Some((a, b, city.revision(), city.join(a, b)));
+            }
+            Some(Command::Lay(lay.found.as_ref()?.3.clone().ok()?))
+        }),
+        Tool::Piece => {
+            // Straight from the toolbox, it goes where the mouse is.
+            let end = lay.end.filter(|_| !lay.carried).or_else(|| near(None));
+            let on = end.map(On::End).or_else(|| Some(On::Ground(place()?, lay.yaw)));
+            on.map(|on| Command::Lay(vec![Laid { mine: if end.is_some() { lay.mine } else { 0 }, ..Laid::new(lay.kind.clone(), lay.own.clone(), on) }]))
         }
+        Tool::Paste => lay.hold.as_ref().and_then(|clip| {
+            let open = &clip.solved.open;
+            let put = match near(None).filter(|_| !open.is_empty()) {
+                Some(to) => Put::Join { mine: open[lay.mine % open.len()], to },
+                None => {
+                    let at = place()?;
+                    city.snap(clip, at, lay.yaw, &BTreeSet::new(), SNAP).unwrap_or(Put::Ground(at, lay.yaw))
+                }
+            };
+            Some(Command::Place(Arc::new(clip.part.clone()), put))
+        }),
     };
 }
 
-fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<Town>, time: Res<Time<Real>>) {
+fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<Town>, kit: Res<Kit>, yard: Res<Yard>, view: Res<View>, time: Res<Time<Real>>) {
+    let lay = &mut *lay;
     for a in asked.read() {
-        let command = match *a {
+        let empty = || Err("Choose some pieces first.".to_string());
+        let command = match a {
             Ask::Tool(t) => {
-                (lay.tool, lay.line) = (t, None);
-                if t != Tool::Look {
-                    lay.chosen = None;
+                lay.take(*t);
+                if *t == Tool::Join {
+                    lay.end = None;
                 }
                 continue;
             }
-            Ask::Turn(by) => {
-                lay.yaw = (lay.yaw + by).rem_euclid(360.0);
+            Ask::Item(i) => {
+                let Some(item) = kit.items.get(*i) else { continue };
+                if lay.tool != Tool::Piece || lay.kind != item.kind {
+                    lay.kind = item.kind.clone();
+                }
+                lay.take(Tool::Piece);
                 continue;
+            }
+            Ask::Print(i) => {
+                let Some(p) = kit.prints.get(*i) else { continue };
+                lay.take(Tool::Paste);
+                lay.hold = Some(p.clip.clone());
+                continue;
+            }
+            Ask::Like(id) => {
+                let Some(p) = town.city.track().piece(*id) else { continue };
+                // Shapes that belong to one place cannot be laid again.
+                if !matches!(p.kind, Kind::Link { .. } | Kind::Path { .. }) {
+                    lay.kind = p.kind.clone();
+                }
+                lay.own = p.own.clone();
+                lay.take(Tool::Piece);
+                continue;
+            }
+            Ask::Turn(by) => {
+                if lay.tool == Tool::Select && !lay.chosen.is_empty() {
+                    let (_, middle) = town.city.copy(&lay.chosen);
+                    Ok(Command::Move(lay.chosen.clone(), Put::Ground(middle, *by)))
+                } else {
+                    let joined = match &lay.plan {
+                        Some(Command::Lay(l)) => matches!(l[..], [Laid { on: On::End(_), .. }]),
+                        Some(Command::Place(_, put)) => matches!(put, Put::Join { .. }),
+                        _ => false,
+                    };
+                    if joined { lay.mine += 1 } else { lay.yaw = (lay.yaw + by).rem_euclid(360.0) }
+                    continue;
+                }
             }
             Ask::Elsewhere => {
                 lay.end = None;
-                if !lay.tool.lays_pieces() {
-                    lay.tool = Tool::Straight;
+                if lay.tool != Tool::Join {
+                    lay.take(Tool::Piece);
+                }
+                continue;
+            }
+            Ask::Undo | Ask::Redo => {
+                let done = if *a == Ask::Undo { town.city.undo() } else { town.city.redo() };
+                if !done {
+                    town.say(&time, if *a == Ask::Undo { "There is nothing to undo." } else { "There is nothing to do again." }, false);
+                }
+                continue;
+            }
+            Ask::All => {
+                lay.take(Tool::Select);
+                lay.chosen = town.city.track().pieces.iter().map(|p| p.id).collect();
+                continue;
+            }
+            Ask::Connected => {
+                lay.chosen = town.city.connected(&lay.chosen);
+                continue;
+            }
+            Ask::Copy | Ask::Cut | Ask::Duplicate if lay.chosen.is_empty() => empty(),
+            Ask::Copy | Ask::Cut | Ask::Duplicate => {
+                let clip = Arc::new(Clip::new(town.city.copy(&lay.chosen).0, town.city.track()));
+                let n = clip.part.pieces.len();
+                if *a == Ask::Duplicate {
+                    lay.take(Tool::Paste);
+                    (lay.hold, lay.yaw) = (Some(clip), 0.0);
+                    continue;
+                }
+                lay.clip = Some(clip);
+                if *a == Ask::Copy {
+                    town.say(&time, format!("Copied {n} {}.", if n == 1 { "piece" } else { "pieces" }), false);
+                    continue;
+                }
+                Ok(Command::Remove(std::mem::take(&mut lay.chosen)))
+            }
+            Ask::Paste => {
+                match lay.clip.clone() {
+                    Some(c) => {
+                        lay.take(Tool::Paste);
+                        (lay.hold, lay.yaw) = (Some(c), 0.0);
+                    }
+                    None => town.say(&time, "Nothing was copied yet.", true),
                 }
                 continue;
             }
             Ask::Build => {
                 lay.line = None;
-                Ok(Command::Lay(std::mem::take(&mut lay.plan)))
+                lay.drag = None;
+                match lay.plan.take() {
+                    Some(c) => Ok(c),
+                    // Why two ends cannot be joined.
+                    None => match &lay.found {
+                        Some((.., Err(e))) if lay.tool == Tool::Join => Err(e.clone()),
+                        _ => continue,
+                    },
+                }
             }
-            Ask::Close => town.city.close().map(Command::Lay),
+            Ask::Close => town.city.close(lay.end).map(Command::Lay),
             Ask::Example => Ok(Command::Lay(world::City::example())),
+            Ask::Edit(list, stroke) => {
+                if let Err(e) = town.city.apply_in(Command::Edit(list.clone()), Some(*stroke)) {
+                    town.say(&time, e, true);
+                }
+                continue;
+            }
+            Ask::Switch(id) => {
+                // The one that is chosen, or the next one ahead of the train.
+                let one = || if *view == View::Sky { lay.chosen.iter().copied().find(|id| town.city.solved().piece(*id).is_some_and(|p| sim::ways(p) > 1)) } else { yard.junction() };
+                match id.or_else(one).and_then(|id| town.city.solved().piece(id)) {
+                    Some(p) => {
+                        let now = town.city.switches().get(&p.id).copied().unwrap_or(0);
+                        Ok(Command::Switch(p.id, (now + 1) % sim::ways(p)))
+                    }
+                    None => Err(if *view == View::Sky { "Choose a junction first.".into() } else { "There is no junction ahead.".into() }),
+                }
+            }
             Ask::Remove => {
                 // What is chosen, or the piece that was laid last.
-                let Some(id) = lay.chosen.or(lay.end.map(|e| e.0)) else { continue };
-                let before = town.city.solved().piece(id).and_then(|_| town.city.track().piece(id)?.on).map(|a| a.to);
-                if lay.chosen.take().is_none() {
-                    lay.end = before;
+                if lay.chosen.is_empty() {
+                    let Some(id) = lay.end.map(|e| e.0) else { continue };
+                    lay.end = town.city.track().piece(id).and_then(|p| p.on).map(|a| a.to);
+                    Ok(Command::Remove([id].into()))
+                } else {
+                    Ok(Command::Remove(std::mem::take(&mut lay.chosen)))
                 }
-                Ok(Command::Remove(vec![id]))
             }
             _ => continue,
         };
-        let adds = matches!(&command, Ok(Command::Lay(_)));
-        if matches!(&command, Ok(Command::Lay(l)) if l.is_empty()) {
-            continue;
-        }
-        match command.and_then(|c| town.city.apply(c)) {
-            Ok(new) if adds => {
-                // On from the far end of what was laid.
-                lay.end = new.last().map(|id| End(*id, 1)).filter(|e| town.city.solved().open.contains(e));
-                if town.city.solved().open.is_empty() {
-                    lay.tool = Tool::Look;
+        let command = match command {
+            Ok(Command::Lay(l)) if l.is_empty() => continue,
+            Ok(c) => c,
+            Err(e) => {
+                town.say(&time, e, true);
+                continue;
+            }
+        };
+        let (lays, places, throws) = (matches!(command, Command::Lay(_)), matches!(command, Command::Place(..)), if let Command::Switch(id, w) = command { Some((id, w)) } else { None });
+        let was_open = !town.city.solved().open.is_empty();
+        match town.city.apply(command) {
+            Ok(new) => {
+                if let Some((id, w)) = throws {
+                    let n = town.city.solved().piece(id).map_or(1, sim::ways);
+                    town.say(&time, format!("The junction is set to way {} of {n}.", w + 1), false);
+                }
+                if lays && lay.tool != Tool::Join {
+                    // On from the far end of what was laid.
+                    let next = new.last().and_then(|id| {
+                        let s = town.city.solved().piece(*id)?;
+                        // Both ends of the first piece are open. It goes on from the
+                        // far one, not from where it was begun.
+                        let free = town.city.track().piece(*id).is_some_and(|p| p.on.is_none());
+                        let far = |e: &&End| e.0 == *id && s.lane(e.1) == 0 && !(free && e.1 == 0);
+                        town.city.solved().open.iter().find(far).copied()
+                    });
+                    lay.end = next;
+                    lay.mine = 0;
+                }
+                if (lays || places) && was_open && town.city.solved().open.is_empty() {
+                    if lay.tool != Tool::Paste {
+                        lay.take(Tool::Select);
+                    }
                     town.say(&time, "The circuit is closed.", false);
                 }
             }
-            Ok(_) => {}
             Err(e) => town.say(&time, e, true),
         }
     }
@@ -276,12 +551,16 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
 #[derive(Resource, Default)]
 struct Ghost {
     /// What is shown, to notice when it changes.
-    plan: Vec<Laid>,
-    chosen: Option<u32>,
+    laid: Vec<Laid>,
+    chosen: BTreeSet<u32>,
     revision: u64,
-    shown: Vec<Entity>,
+    pieces: Vec<Entity>,
+    marks: Vec<Entity>,
+    /// A part that is moved as a whole.
+    part: Option<(Arc<Clip>, Entity, Vec<Entity>)>,
+    fine: Option<bool>,
     /// Why it cannot be laid.
-    pub why: Option<String>,
+    why: Option<String>,
 }
 
 #[derive(Resource)]
@@ -299,35 +578,100 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
     config.depth_bias = -1.0;
 }
 
-fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>) {
-    if ghost.plan == lay.plan && ghost.chosen == lay.chosen && ghost.revision == town.city.revision() {
-        return;
-    }
-    ghost.shown.drain(..).for_each(|e| commands.entity(e).despawn());
-    (ghost.plan, ghost.chosen, ghost.revision) = (lay.plan.clone(), lay.chosen, town.city.revision());
-    let mut show = |p: &track::Solid, tint: &Handle<StandardMaterial>| {
+#[allow(clippy::too_many_arguments)]
+fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>, mut looks: Query<&mut MeshMaterial3d<StandardMaterial>>) {
+    let ghost = &mut *ghost;
+    let changed = ghost.revision != town.city.revision();
+    ghost.revision = town.city.revision();
+    // A little higher, to be seen on top of track that is there.
+    let up = Vec3::Y * 0.04;
+    let mut show = |p: &Solid, tint: &Handle<StandardMaterial>| {
         let skin = skin::piece(p);
-        // A little higher, to be seen on top of track that is there.
-        let at = Transform::from_translation(to_world(skin.from) + Vec3::Y * 0.04);
-        ghost.shown.push(commands.spawn((Mesh3d(meshes.add(toy::track(&skin, false))), MeshMaterial3d(tint.clone()), at, bevy::light::NotShadowCaster)).id());
+        (Mesh3d(meshes.add(toy::track(&skin, None))), MeshMaterial3d(tint.clone()), Transform::from_translation(to_world(skin.from) + up), bevy::light::NotShadowCaster)
     };
-    if let Some(p) = lay.chosen.and_then(|id| town.city.solved().piece(id)) {
-        show(p, &tints.chosen);
+    if changed || ghost.chosen != lay.chosen {
+        ghost.marks.drain(..).for_each(|e| commands.entity(e).despawn());
+        ghost.marks.extend(lay.chosen.iter().filter_map(|id| town.city.solved().piece(*id)).map(|p| commands.spawn(show(p, &tints.chosen)).id()));
+        ghost.chosen.clone_from(&lay.chosen);
     }
-    if !lay.plan.is_empty() {
-        let (pieces, fine) = town.city.preview(lay.plan.clone());
-        pieces.iter().for_each(|p| show(p, if fine.is_ok() { &tints.good } else { &tints.bad }));
-        let why = fine.err();
-        if let Some(e) = why.clone().filter(|_| why != ghost.why) {
-            town.say(&time, e, true);
+
+    let mut why = ghost.why.clone();
+    let laid: &[Laid] = if let Some(Command::Lay(l)) = &lay.plan { l } else { &[] };
+    if changed || ghost.laid != laid {
+        ghost.pieces.drain(..).for_each(|e| commands.entity(e).despawn());
+        ghost.laid = laid.to_vec();
+        if !laid.is_empty() {
+            let (pieces, fine) = town.city.preview(laid);
+            ghost.pieces.extend(pieces.iter().map(|p| commands.spawn(show(p, if fine.is_ok() { &tints.good } else { &tints.bad })).id()));
+            why = fine.err();
+        }
+    }
+
+    let part = match &lay.plan {
+        Some(Command::Place(_, put)) => lay.hold.as_ref().map(|c| (c, *put)),
+        Some(Command::Move(_, put)) => lay.drag.as_ref().map(|d| (&d.clip, *put)),
+        _ => None,
+    };
+    if ghost.part.as_ref().is_some_and(|g| part.is_none_or(|p| !Arc::ptr_eq(p.0, &g.0))) && let Some((_, e, _)) = ghost.part.take() {
+        commands.entity(e).despawn();
+    }
+    if let Some((clip, put)) = part && let Some((at, yaw)) = town.city.place_of(clip, put) {
+        let place = Transform::from_translation(to_world(at)).with_rotation(Quat::from_rotation_y((yaw as f32).to_radians()));
+        let fine = town.city.takes(clip, at, yaw);
+        match &ghost.part {
+            Some((_, e, _)) => if let Ok(mut t) = places.get_mut(*e) { *t = place },
+            None => {
+                let children: Vec<Entity> = clip.solved.pieces.iter().map(|p| commands.spawn(show(p, &tints.good)).id()).collect();
+                let e = commands.spawn((place, Visibility::default())).add_children(&children).id();
+                ghost.part = Some((clip.clone(), e, children));
+                ghost.fine = None;
+            }
+        }
+        if ghost.fine != Some(fine.is_ok()) && let Some((_, _, children)) = &ghost.part {
+            let tint = if fine.is_ok() { &tints.good } else { &tints.bad };
+            let mut all = true;
+            for c in children {
+                match looks.get_mut(*c) {
+                    Ok(mut m) => m.0 = tint.clone(),
+                    // They only exist from the next frame on.
+                    Err(_) => all = false,
+                }
+            }
+            ghost.fine = all.then_some(fine.is_ok());
+        }
+        why = fine.err();
+    } else if laid.is_empty() {
+        why = None;
+    }
+    if why != ghost.why {
+        if let Some(e) = &why {
+            town.say(&time, e.clone(), true);
         }
         ghost.why = why;
     }
 }
 
-/// Shows the open ends, and where the next piece goes.
-fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, view: Res<View>, eye: Single<&GlobalTransform, With<Camera3d>>) {
-    if *view != View::Sky || lay.tool == Tool::Look {
+/// Shows the open ends, where the next piece goes, and how junctions are set.
+fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, view: Res<View>, eye: Single<&GlobalTransform, With<Camera3d>>) {
+    let eye = eye.translation();
+    let blue = Color::srgb(0.2, 0.55, 1.0);
+    let ahead = if *view == View::Sky { None } else { yard.junction() };
+    for p in town.city.solved().pieces.iter().filter(|p| p.routes.len() > 1) {
+        let far = eye.distance(to_world(p.at));
+        // Far away they would only be in the way.
+        if far > 260.0 && !lay.chosen.contains(&p.id) && ahead != Some(p.id) {
+            continue;
+        }
+        let high = DVec3::Z * 10.0;
+        for way in yard.choices(p.id) {
+            let points: Vec<Vec3> = way.iter().map(|q| to_world(*q + high)).collect();
+            let color = if ahead == Some(p.id) { Color::srgb(1.0, 0.55, 0.1) } else { blue };
+            gizmos.linestrip(points.iter().copied(), color);
+            let [.., a, b] = points[..] else { continue };
+            gizmos.arrow(a, b, color).with_tip_length(1.4);
+        }
+    }
+    if *view != View::Sky || lay.tool == Tool::Select && lay.drag.is_none() {
         return;
     }
     let solved = town.city.solved();
@@ -335,8 +679,8 @@ fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, view: Res<View>, e
         let Some(p) = solved.port(*e) else { continue };
         let at = to_world(p.pos + DVec3::Z * 12.0);
         // As large on the screen from far away.
-        let long = (eye.translation().distance(at) * 0.045).max(2.0);
-        let color = if lay.end == Some(*e) && lay.tool.lays_pieces() { Color::srgb(1.0, 0.55, 0.1) } else { Color::srgb(0.1, 0.75, 0.3) };
+        let long = (eye.distance(at) * 0.045).max(2.0);
+        let color = if lay.end == Some(*e) && matches!(lay.tool, Tool::Piece | Tool::Join) { Color::srgb(1.0, 0.55, 0.1) } else { Color::srgb(0.1, 0.75, 0.3) };
         gizmos.arrow(at, at + toy::direction(p.dir()) * long, color).with_tip_length(long * 0.4);
     }
 }

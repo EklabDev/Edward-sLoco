@@ -6,6 +6,8 @@ use bevy::math::{DVec2, DVec3};
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use std::f64::consts::TAU;
+use crate::kit::color;
+use track::Fields;
 use track::skin::{Part, Skin};
 
 /// A direction of track, in the world.
@@ -26,15 +28,20 @@ fn linear(c: Color) -> [f32; 4] {
 }
 
 /// The mesh of a piece of track, standing where `skin.from` is. Without
-/// `painted`, it is white and takes the colour of its material.
-pub fn track(skin: &Skin, painted: bool) -> Mesh {
+/// fields, it is white and takes the colour of its material.
+pub fn track(skin: &Skin, fields: Option<&Fields>) -> Mesh {
+    let of = |i: usize| fields.map_or(Color::WHITE, |f| color(f.colors[i]));
     let color = |p: &Part| {
         linear(match p {
-            _ if !painted => Color::WHITE,
-            Part::Bed => Color::srgb(0.68, 0.63, 0.56),
-            Part::Rail => Color::srgb(0.42, 0.44, 0.48),
-            Part::Tie => Color::srgb(0.42, 0.28, 0.18),
+            Part::Bed => of(0),
+            Part::Rail => of(1),
+            Part::Tie => of(2),
+            _ if fields.is_none() => Color::WHITE,
             Part::Pillar => Color::srgb(0.8, 0.78, 0.73),
+            Part::Platform => Color::srgb(0.78, 0.74, 0.7),
+            Part::Trim => Color::srgb(0.95, 0.93, 0.86),
+            Part::Roof => Color::srgb(0.2, 0.5, 0.42),
+            Part::Stop => Color::srgb(0.85, 0.2, 0.15),
         })
     };
     mesh(

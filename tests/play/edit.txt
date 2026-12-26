@@ -1,0 +1,64 @@
+# The track editor, and a junction that is set from the seat.
+wait 2
+key Digit1
+over -50 0
+wait 0.2
+click
+key Enter
+on Junction left
+click
+over 0 60
+key Enter
+key Digit1
+key Enter
+expect pieces 4
+key Escape
+# Longer, with a click on "8" for the first piece.
+over -40 0
+wait 0.2
+click
+expect chosen 1
+mark
+wait 0.5
+expect same
+shot target/play/edit-1-window.png
+at 1156 80
+click
+wait 0.3
+expect changed
+shot target/play/edit-2-longer.png
+cmd KeyZ
+expect same
+# Another colour for the bed of all of them.
+key KeyL
+expect chosen 4
+wait 0.3
+at 1126 164
+click
+wait 0.3
+expect changed
+shot target/play/edit-3-red.png
+cmd KeyZ
+expect same
+key Escape
+# Set the junction from the seat. The train goes on the chosen
+# piece, which has to be longer than the train.
+over -40 0
+wait 0.2
+click
+expect chosen 1
+wait 0.3
+at 1156 80
+click
+wait 0.3
+key KeyT
+expect cars 3
+key KeyF
+expect riding
+expect way 0
+key KeyX
+expect way 1
+wait 0.5
+shot target/play/edit-4-ahead.png
+key Escape
+expect sky

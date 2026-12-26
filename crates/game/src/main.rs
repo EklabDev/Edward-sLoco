@@ -1,6 +1,8 @@
 //! The game: what is seen, heard and clicked.
 
 mod camera;
+mod files;
+mod kit;
 mod lay;
 mod map;
 mod play;
@@ -16,25 +18,51 @@ use bevy_egui::EguiPlugin;
 use bevy_egui::input::EguiWantsInput;
 
 /// Everything that a button or a key can ask for.
-#[derive(Message, Clone, Copy, Debug, PartialEq)]
+#[derive(Message, Clone, Debug, PartialEq)]
 pub enum Ask {
     Tool(lay::Tool),
-    /// Lay what is shown.
+    /// Something from the toolbox, by its number.
+    Item(usize),
+    /// A blueprint, by its number.
+    Print(usize),
+    /// More pieces like this one.
+    Like(u32),
+    /// Do what is shown.
     Build,
     /// Take away what is chosen, or the last piece.
     Remove,
     /// Begin somewhere else.
     Elsewhere,
-    /// Turn a piece that is not attached.
+    /// Turn what is chosen, or what is about to be laid.
     Turn(f64),
     Close,
     Example,
+    /// Pieces as they should be. Those of the same stroke are undone together.
+    Edit(Vec<(u32, track::Kind, track::Own)>, u64),
+    /// Sets a junction to its next way.
+    Switch(Option<u32>),
+    All,
+    Connected,
+    Copy,
+    Cut,
+    Paste,
+    Duplicate,
+    Undo,
+    Redo,
     /// A train with so many vehicles, or none.
     Train(usize),
+    /// Its speed, in millimetres of track per second.
+    Speed(f64),
     Go,
     Ride,
     NextSeat,
     Leave,
+    Save(String),
+    Load(String),
+    /// An empty city, so many metres wide.
+    New(f32),
+    /// What is chosen, as a blueprint.
+    Keep(String),
 }
 
 /// The order in which everything happens in a frame.
@@ -50,6 +78,9 @@ pub enum Step {
 #[derive(Resource, Default)]
 pub struct Town {
     pub city: world::City,
+    /// What it was saved as, and how it was then.
+    pub name: String,
+    pub saved: u64,
     pub news: Option<News>,
 }
 
@@ -76,7 +107,7 @@ pub struct Pointer {
     pub keys: bool,
 }
 
-fn point(mut p: ResMut<Pointer>, mut moved: MessageReader<CursorMoved>, mut left: MessageReader<CursorLeft>, scroll: Res<AccumulatedMouseScroll>, panel: Res<EguiWantsInput>) {
+fn point(mut p: ResMut<Pointer>, lay: Res<lay::Lay>, mut moved: MessageReader<CursorMoved>, mut left: MessageReader<CursorLeft>, scroll: Res<AccumulatedMouseScroll>, panel: Res<EguiWantsInput>) {
     let before = p.last;
     if left.read().count() > 0 {
         p.last = None;
@@ -85,7 +116,8 @@ fn point(mut p: ResMut<Pointer>, mut moved: MessageReader<CursorMoved>, mut left
         p.last = Some(m.position);
     }
     p.by = p.last.zip(before).map_or(Vec2::ZERO, |(a, b)| a - b);
-    let over = panel.wants_any_pointer_input();
+    // What comes out of the toolbox still belongs to it until it is let go.
+    let over = if lay.carried { panel.is_pointer_over_area() } else { panel.wants_any_pointer_input() };
     p.at = p.last.filter(|_| !over);
     p.keys = !panel.wants_any_keyboard_input();
     // Trackpads count in pixels, and mice in notches.
@@ -106,7 +138,7 @@ fn close(mut asked: MessageReader<WindowCloseRequested>, mut exit: MessageWriter
 /// world apart first, and on a Mac that now and then waits forever: the main
 /// thread for the render thread, which has the window's last handle, and the
 /// render thread for the main one to close it.
-fn leave(mut asked: MessageReader<AppExit>) {
+pub fn leave(mut asked: MessageReader<AppExit>) {
     let all: Vec<&AppExit> = asked.read().collect();
     if !all.is_empty() {
         let code = all.iter().find_map(|e| if let AppExit::Error(n) = e { Some(n.get()) } else { None });
@@ -156,7 +188,9 @@ fn main() -> AppExit {
         .configure_sets(Update, (Step::Input, Step::Change, Step::Move, Step::Look).chain())
         .add_systems(Update, point.before(Step::Input))
         .add_systems(Last, (close, leave).chain())
-        .add_plugins((map::plugin, rails::plugin, train::plugin, camera::plugin, lay::plugin, ui::plugin));
+        .init_resource::<files::Folder>()
+        .init_resource::<kit::Kit>()
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, camera::plugin, lay::plugin, ui::plugin));
     if let Some(s) = script {
         app.add_plugins(play::Play(s));
     }

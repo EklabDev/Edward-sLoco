@@ -139,7 +139,7 @@ Each stage ends with something playable.
 |---|---|---|
 | 0. Foundation | Project, track code copied and trimmed, tests and builds for Windows and macOS | The copied track tests pass, and an empty map opens on both systems |
 | 1. **First ride** | Flat map, sky view, straight, curve and slope, one train, seat view | You lay a closed circuit and ride around it |
-| 2. Building tools | Toolbox, pop-up track editor, junctions, selection, copy and paste, undo, saving, blueprints | You copy a station with its tracks, place it three times, connect them, save and load |
+| 2. **Building tools** | Toolbox, pop-up track editor, junctions, selection, copy and paste, undo, saving, blueprints | You copy a station with its tracks, place it three times, connect them, save and load |
 | 3. Terrain | Brushes, paint, water, embankments, tunnels, bridges | A railway crosses a hill and a river without gaps, and undo restores the land |
 | 4. Roads | Road pieces, junctions, level crossings, cars | 100 cars drive for 30 minutes without a permanent jam |
 | 5. Buildings | Ready-made set, building editor, trees and street furniture | You change a ready-made house, save it and place a street of them |
@@ -148,7 +148,7 @@ Each stage ends with something playable.
 
 Decide after stage 1 whether laying track and riding it is fun. It is the heart of the game and the cheapest point to change direction.
 
-**Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One saved test city is measured at every stage.
+**Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One saved test city, `tests/cities/large.json`, is measured at every stage with `tests/speed.txt`. Stage 2: 60 fps with 2,016 track pieces, on the Mac used for development; not yet measured on a gaming PC.
 
 ## 7. Publishing on Steam
 

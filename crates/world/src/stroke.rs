@@ -34,7 +34,7 @@ pub fn stroke(city: &City, line: &[DVec3], from: Option<End>, to: Option<End>, r
             points.pop();
         }
     }
-    let link = |on| Laid { kind: Kind::Link { to: to.unwrap() }, own: Own::new(), on };
+    let link = |on| Laid::new(Kind::Link { to: to.unwrap() }, Own::new(), on);
     if points.len() < if round { 4 } else { 2 } {
         return (goal.is_some() && from.is_some()).then(|| vec![link(On::End(from.unwrap()))]);
     }
@@ -46,7 +46,7 @@ pub fn stroke(city: &City, line: &[DVec3], from: Option<End>, to: Option<End>, r
         Point { at: DVec3::new(d.x * c + d.y * s, d.y * c - d.x * s, 0.0), tilt: None }
     };
     let on = from.filter(|_| start.is_some()).map_or(On::Ground(first, yaw), On::End);
-    let mut out = vec![Laid { kind: Kind::Path { points: points.iter().map(seen).collect(), closed: round }, own: Own::new(), on }];
+    let mut out = vec![Laid::new(Kind::Path { points: points.iter().map(seen).collect(), closed: round }, Own::new(), on)];
     if goal.is_some() && !round {
         out.push(link(On::Last));
     }
@@ -115,7 +115,7 @@ mod tests {
     #[test]
     fn a_line_joins_two_ends() {
         let mut c = City::default();
-        let piece = |x: f64, y: f64| Laid { kind: Kind::Straight { length: Len::Units(4.0), rise: 0.0 }, own: Own::new(), on: On::Ground(DVec3::new(x, y, 0.0), 0.0) };
+        let piece = |x: f64, y: f64| Laid::new(Kind::Straight { length: Len::Units(4.0), rise: 0.0 }, Own::new(), On::Ground(DVec3::new(x, y, 0.0), 0.0));
         let ids = lay(&mut c, vec![piece(-700.0, 0.0), piece(1300.0, 500.0)]);
         let line = drawn(|t| DVec3::new(-60.0 + 1360.0 * t, 500.0 * t * t * (3.0 - 2.0 * t), 0.0));
         let made = stroke(&c, &line, Some(End(ids[0], 1)), Some(End(ids[1], 0)), false).unwrap();

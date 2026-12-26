@@ -2,9 +2,13 @@
 //! Knows nothing about windows or graphics.
 
 pub mod city;
+mod clip;
+mod nets;
+pub mod save;
 mod stroke;
 
-pub use city::{City, Command, Laid, On};
+pub use city::{City, Command, Laid, On, Put, Stock};
+pub use clip::{Blueprint, Clip};
 pub use stroke::stroke;
 use glam::{DVec3, Vec3};
 

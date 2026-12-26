@@ -1,7 +1,7 @@
 # The example with its hill, chosen from the panel, and pieces taken away.
 wait 2
 shot target/play/hill-0-empty.png
-at 86 176
+on Lay an example circuit
 click
 wait 0.5
 shot target/play/hill-1.png

@@ -1,77 +1,372 @@
 //! The panels.
 
 use crate::camera::View;
+use crate::files::{Folder, Shelf, proper};
+use crate::kit::{self, Group, Kit, Lines};
 use crate::lay::{Lay, Tool};
+use crate::rails::Survey;
 use crate::train::{self, Yard};
-use crate::{Ask, Town};
+use crate::{Ask, Pointer, Town};
+use bevy::ecs::system::SystemParam;
+use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, EguiPrimaryContextPass, egui};
 use egui::{Align2, Color32, RichText};
+use track::{Fields, Kind, Len, Own, Piece};
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(EguiPrimaryContextPass, panels);
+    app.init_resource::<Marks>().add_systems(EguiPrimaryContextPass, panels);
 }
 
 /// How long news is shown, in seconds.
 const NEWS: f32 = 5.0;
 
-#[allow(clippy::too_many_arguments)]
-fn panels(mut contexts: EguiContexts, mut lay: ResMut<Lay>, town: Res<Town>, mut yard: ResMut<Yard>, view: Res<View>, time: Res<Time<Real>>, mut ask: MessageWriter<Ask>, mut advice: Local<(u64, Vec<String>)>) -> Result {
-    let ctx = contexts.ctx_mut()?;
-    let mut asked = vec![];
-    if advice.0 != town.city.revision() {
-        let text = |n: track::Note| n.piece.and_then(|id| town.city.track().piece(id)).map_or(n.text.clone(), |p| format!("{}: {}", town.city.track().name(p), n.text));
-        *advice = (town.city.revision(), town.city.advice().into_iter().map(text).collect());
+/// Where buttons are, for scripts that play the game.
+#[derive(Resource, Default)]
+pub struct Marks(pub HashMap<String, Vec2>);
+
+/// What the panels remember between frames.
+#[derive(Default)]
+struct Memory {
+    search: String,
+    /// The window with the cities.
+    cities: bool,
+    list: Vec<String>,
+    name: String,
+    print: String,
+    /// Something that would lose or replace a city, until it is confirmed.
+    sure: Option<(String, Ask)>,
+    /// Counts how often the mouse was let go. Changes in between are one step.
+    stroke: u64,
+}
+
+#[derive(SystemParam)]
+struct Seen<'w> {
+    town: Res<'w, Town>,
+    survey: Res<'w, Survey>,
+    kit: Res<'w, Kit>,
+    folder: Res<'w, Folder>,
+    view: Res<'w, View>,
+    pointer: Res<'w, Pointer>,
+    time: Res<'w, Time<Real>>,
+}
+
+struct Hand<'a> {
+    asked: Vec<Ask>,
+    marks: &'a mut Marks,
+}
+
+impl Hand<'_> {
+    fn mark(&mut self, name: &str, r: &egui::Response) {
+        // What is scrolled out of sight cannot be clicked.
+        let c = r.rect.center();
+        if !r.interact_rect.contains(c) {
+            return;
+        }
+        self.marks.0.insert(name.into(), Vec2::new(c.x, c.y));
     }
-    if let View::Seat { car, seat, .. } = *view {
-        egui::Window::new("Ride").anchor(Align2::CENTER_BOTTOM, [0.0, -16.0]).title_bar(false).resizable(false).show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                let place = if car == 0 { "Driver".into() } else { format!("Coach {car}, seat {}", seat + 1) };
-                ui.label(RichText::new(place).strong());
-                if ui.button("Next seat (V)").clicked() {
-                    asked.push(Ask::NextSeat);
-                }
-                drive(ui, &mut yard, &mut asked);
-                if ui.button("Get out (Esc)").clicked() {
-                    asked.push(Ask::Leave);
-                }
-            });
-            ui.label("Drag to look around.");
-        });
+
+    fn button(&mut self, ui: &mut egui::Ui, on: bool, text: &str, tip: &str) -> bool {
+        let r = ui.add_enabled(on, egui::Button::new(text));
+        self.mark(text, &r);
+        let r = if tip.is_empty() { r } else { r.on_hover_text(tip) };
+        r.clicked()
+    }
+
+    fn ask(&mut self, ui: &mut egui::Ui, on: bool, text: &str, tip: &str, ask: Ask) {
+        if self.button(ui, on, text, tip) {
+            self.asked.push(ask);
+        }
+    }
+}
+
+fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard: ResMut<Yard>, mut ask: MessageWriter<Ask>, mut memory: Local<Memory>, mut marks: ResMut<Marks>) -> Result {
+    let ctx = contexts.ctx_mut()?;
+    marks.0.clear();
+    let mut hand = Hand { asked: vec![], marks: &mut marks };
+    let memory = &mut *memory;
+    let town = &seen.town;
+    if ctx.input(|i| i.pointer.any_released()) {
+        memory.stroke += 1;
+    }
+    lay.carried &= ctx.input(|i| i.pointer.any_down());
+    if let View::Seat { car, seat, .. } = *seen.view {
+        ride(ctx, car, seat, &mut yard, town, &mut hand);
     } else {
-        egui::Window::new("Track").anchor(Align2::LEFT_TOP, [12.0, 12.0]).collapsible(false).resizable(false).default_width(230.0).show(ctx, |ui| {
-            tools(ui, &mut lay, &town, &mut asked);
-            ui.separator();
-            trains(ui, &mut yard, &town, &mut asked);
-        });
-        egui::Window::new("Help").anchor(Align2::LEFT_BOTTOM, [12.0, -12.0]).title_bar(false).resizable(false).show(ctx, |ui| {
-            ui.label(match lay.tool {
-                Tool::Look => "Click a piece to choose it, or a train to ride in it. Drag to move the view.",
-                Tool::Draw => "Hold the mouse button and draw. Begin or finish at an arrow to join track there.",
-                _ if lay.end.is_some() => "Click or press Enter to lay the blue piece. Click another arrow to go on there. N: begin somewhere else.",
-                _ => "Click where the track should begin. R: turn it.",
-            });
-            ui.label(RichText::new("Move: WASD   Turn: right button or Q, E   Zoom: scroll").weak());
-        });
-        if !advice.1.is_empty() {
-            egui::Window::new("Good to know").anchor(Align2::RIGHT_TOP, [-12.0, 12.0]).resizable(false).default_width(260.0).show(ctx, |ui| {
-                for a in advice.1.iter().take(5) {
-                    ui.label(a);
+        toolbox(ctx, memory, &seen, &mut lay, &mut yard, &mut hand);
+        editor(ctx, memory, town, &mut lay, &mut hand);
+        if memory.cities {
+            cities(ctx, memory, &seen, &mut hand);
+        }
+        help(ctx, &lay);
+        let notes = &seen.survey.notes;
+        if !notes.is_empty() {
+            egui::Window::new("Good to know").anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0]).resizable(false).default_width(260.0).show(ctx, |ui| {
+                for n in notes.iter().take(4) {
+                    let name = n.piece.and_then(|id| town.city.track().piece(id)).map(|p| format!("{}: ", town.city.track().name(p)));
+                    if ui.add(egui::Label::new(format!("{}{}", name.unwrap_or_default(), n.text)).sense(egui::Sense::click())).on_hover_text("Click to choose it").clicked() {
+                        lay.chosen = n.piece.into_iter().collect();
+                        hand.asked.push(Ask::Tool(Tool::Select));
+                    }
                 }
-                if advice.1.len() > 5 {
-                    ui.label(format!("and {} more", advice.1.len() - 5));
+                if notes.len() > 4 {
+                    ui.label(format!("and {} more", notes.len() - 4));
                 }
             });
         }
+        if let Some(r) = lay.frame(&seen.pointer) {
+            let r = egui::Rect::from_min_max([r.min.x, r.min.y].into(), [r.max.x, r.max.y].into());
+            let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("frame")));
+            p.rect(r, 2.0, Color32::from_rgba_unmultiplied(255, 205, 60, 30), egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 60)), egui::StrokeKind::Middle);
+        }
     }
-    if let Some(n) = town.news.as_ref().filter(|n| time.elapsed_secs() - n.since < NEWS) {
+    sure(ctx, memory, &mut hand);
+    if let Some(n) = town.news.as_ref().filter(|n| seen.time.elapsed_secs() - n.since < NEWS) {
         egui::Window::new("News").anchor(Align2::CENTER_TOP, [0.0, 14.0]).title_bar(false).resizable(false).interactable(false).show(ctx, |ui| {
             ui.label(RichText::new(&n.text).size(16.0).color(if n.bad { Color32::from_rgb(255, 140, 120) } else { Color32::from_rgb(150, 230, 160) }));
         });
     }
-    ask.write_batch(asked);
+    ask.write_batch(hand.asked);
     Ok(())
 }
+
+fn help(ctx: &egui::Context, lay: &Lay) {
+    egui::Window::new("Help").anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).title_bar(false).resizable(false).show(ctx, |ui| {
+        ui.label(match lay.tool {
+            Tool::Select if lay.chosen.is_empty() => "Click a piece to choose it, or a train to ride in it. Shift and drag draws a frame.",
+            Tool::Select => "Drag to move it. R: turn. L: everything connected. Shift and click: one more or less.",
+            Tool::Draw => "Hold the mouse button and draw. Begin or finish at an arrow to join track there.",
+            Tool::Join => "Click one arrow and then another one.",
+            Tool::Paste => "Click to put it down, as often as you like. R: turn, or use its next end. Esc: done.",
+            Tool::Piece if lay.end.is_some() => "Click or press Enter to lay the blue piece. R: use its next end. N: begin somewhere else.",
+            Tool::Piece => "Click where the track should begin. R: turn it.",
+        });
+        ui.label(RichText::new("Move: WASD   Turn: right button or Q, E   Zoom: scroll").weak());
+    });
+}
+
+/// Asks once more before something is lost.
+fn sure(ctx: &egui::Context, memory: &mut Memory, hand: &mut Hand) {
+    let Some((text, ask)) = memory.sure.clone() else { return };
+    egui::Window::new("Are you sure?").anchor(Align2::CENTER_CENTER, [0.0, 0.0]).collapsible(false).resizable(false).show(ctx, |ui| {
+        ui.label(text);
+        ui.horizontal(|ui| {
+            if hand.button(ui, true, "Yes", "") {
+                hand.asked.push(ask);
+                memory.sure = None;
+                memory.cities = false;
+            }
+            if hand.button(ui, true, "No", "") {
+                memory.sure = None;
+            }
+        });
+    });
+}
+
+fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand) {
+    let town = &seen.town;
+    let changed = town.city.revision() != town.saved;
+    let mut open = true;
+    egui::Window::new("Cities").open(&mut open).collapsible(false).resizable(false).default_pos([300.0, 60.0]).default_width(280.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut memory.name).hint_text("Name of this city").desired_width(170.0));
+            hand.mark("Name", &r);
+            if hand.button(ui, !memory.name.trim().is_empty(), "Save", "") {
+                let ask = Ask::Save(memory.name.clone());
+                // Another city with this name is not replaced without a question.
+                let other = proper(&memory.name).is_ok_and(|n| n != town.name && seen.folder.has(Shelf::Cities, &n));
+                if other {
+                    memory.sure = Some((format!("There is a city \"{}\" already. Replace it?", memory.name.trim()), ask));
+                } else {
+                    hand.asked.push(ask);
+                    memory.cities = false;
+                }
+            }
+        });
+        let mut leave = |hand: &mut Hand, ask: Ask, cities: &mut bool| {
+            if changed && !town.city.track().pieces.is_empty() {
+                memory.sure = Some(("This city has changes that are not saved. Leave it?".into(), ask));
+            } else {
+                hand.asked.push(ask);
+                *cities = false;
+            }
+        };
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("New city:");
+            for (name, size) in [("Small", 500.0), ("Usual", 1000.0), ("Large", 2000.0)] {
+                if hand.button(ui, true, name, &format!("{size} m wide")) {
+                    leave(hand, Ask::New(size), &mut memory.cities);
+                }
+            }
+        });
+        ui.separator();
+        if memory.list.is_empty() {
+            ui.label("No cities were saved yet.");
+        }
+        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+            for name in &memory.list {
+                let r = ui.add_sized([260.0, 22.0], egui::Button::new(name));
+                hand.mark(&format!("Open {name}"), &r);
+                if r.clicked() {
+                    leave(hand, Ask::Load(name.clone()), &mut memory.cities);
+                }
+            }
+        });
+    });
+    memory.cities &= open;
+}
+
+/// A button with a picture. It can be dragged into the world too.
+fn picture(ui: &mut egui::Ui, name: &str, lines: &Lines, on: bool) -> egui::Response {
+    let size = egui::vec2(60.0, 60.0);
+    let (rect, r) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
+    if ui.is_rect_visible(rect) {
+        let look = if on { &ui.visuals().widgets.active } else { ui.style().interact(&r) };
+        let fill = if on { ui.visuals().selection.bg_fill } else { look.bg_fill };
+        let p = ui.painter();
+        p.rect_filled(rect, 5.0, fill);
+        let mid = rect.center() - egui::vec2(0.0, 10.0);
+        for l in lines {
+            let points: Vec<egui::Pos2> = l.iter().map(|[x, y]| mid + egui::vec2(*x, *y) * 16.0).collect();
+            p.line(points, egui::Stroke::new(2.5, Color32::from_rgb(235, 225, 200)));
+        }
+        let text = egui::WidgetText::from(RichText::new(name).size(10.0)).into_galley(ui, Some(egui::TextWrapMode::Wrap), 57.0, egui::TextStyle::Small);
+        let at = egui::pos2(rect.center().x - text.size().x / 2.0, rect.bottom() - 2.0 - text.size().y.min(26.0));
+        ui.painter().galley(at, text, ui.visuals().text_color());
+    }
+    r.on_hover_text(name)
+}
+
+fn toolbox(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, lay: &mut Lay, yard: &mut Yard, hand: &mut Hand) {
+    let town = &seen.town;
+    let high = ctx.content_rect().height();
+    egui::Window::new("Toolbox").anchor(Align2::LEFT_TOP, [12.0, 12.0]).collapsible(false).resizable(false).default_width(236.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            if hand.button(ui, true, "Cities", "Save, open, or begin a new one") {
+                memory.cities = !memory.cities;
+                memory.list = seen.folder.list(Shelf::Cities);
+                memory.name.clone_from(&town.name);
+            }
+            hand.ask(ui, town.city.can_undo(), "Undo", "Cmd Z", Ask::Undo);
+            hand.ask(ui, town.city.can_redo(), "Redo", "Shift Cmd Z", Ask::Redo);
+            hand.ask(ui, lay.clip.is_some(), "Paste", "Cmd V", Ask::Paste);
+        });
+        ui.horizontal(|ui| {
+            for (tool, name, tip) in [(Tool::Select, "Select", "Esc"), (Tool::Draw, "Draw", "Draw track by hand. Key 6"), (Tool::Join, "Join", "Connect two ends. Key 7")] {
+                let r = ui.selectable_label(lay.tool == tool, name).on_hover_text(tip);
+                hand.mark(name, &r);
+                if r.clicked() {
+                    hand.asked.push(Ask::Tool(tool));
+                }
+            }
+            hand.ask(ui, town.city.solved().open.len() > 1, "Close gap", "Joins the two ends that belong together best. Key C", Ask::Close);
+        });
+        let r = ui.add(egui::TextEdit::singleline(&mut memory.search).hint_text("Search").desired_width(214.0));
+        hand.mark("Search", &r);
+        let find = memory.search.trim().to_lowercase();
+        let fits = |name: &str| name.to_lowercase().contains(&find);
+        egui::ScrollArea::vertical().max_height((high - 300.0).max(150.0)).auto_shrink([false, true]).show(ui, |ui| {
+            ui.set_width(222.0);
+            ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
+            let mut any = false;
+            for g in Group::ALL {
+                let items: Vec<_> = seen.kit.items.iter().enumerate().filter(|(_, i)| i.group == g && fits(&i.name)).collect();
+                if items.is_empty() {
+                    continue;
+                }
+                any = true;
+                shelf(ui, g.name(), &find, |ui| {
+                    for (i, item) in items {
+                        let on = lay.tool == Tool::Piece && std::mem::discriminant(&lay.kind) == std::mem::discriminant(&item.kind) && lay.kind == item.kind;
+                        let r = picture(ui, &item.name, &item.lines, on);
+                        hand.mark(&item.name, &r);
+                        choose(&r, lay, hand, Ask::Item(i));
+                    }
+                });
+            }
+            let prints: Vec<_> = seen.kit.prints.iter().enumerate().filter(|(_, p)| fits(&p.name)).collect();
+            if !prints.is_empty() {
+                any = true;
+                shelf(ui, "My blueprints", &find, |ui| {
+                    for (i, p) in prints {
+                        let r = picture(ui, &p.name, &p.lines, false);
+                        hand.mark(&p.name, &r);
+                        choose(&r, lay, hand, Ask::Print(i));
+                    }
+                });
+            }
+            if !any {
+                ui.label("Nothing here has that name.");
+            }
+        });
+        if town.city.track().pieces.is_empty() {
+            hand.ask(ui, true, "Lay an example circuit", "", Ask::Example);
+        }
+        ui.separator();
+        trains(ui, yard, town, hand);
+    });
+}
+
+fn shelf(ui: &mut egui::Ui, name: &str, find: &str, add: impl FnOnce(&mut egui::Ui)) {
+    // Everything that is found is shown, also on shelves that are closed.
+    let open = (!find.is_empty()).then_some(true);
+    egui::CollapsingHeader::new(name).default_open(true).open(open).show(ui, |ui| ui.horizontal_wrapped(add));
+}
+
+fn choose(r: &egui::Response, lay: &mut Lay, hand: &mut Hand, ask: Ask) {
+    if r.drag_started() {
+        lay.carried = true;
+        hand.asked.push(ask);
+    } else if r.clicked() {
+        hand.asked.push(ask);
+    }
+}
+
+fn ride(ctx: &egui::Context, car: usize, seat: usize, yard: &mut Yard, town: &Town, hand: &mut Hand) {
+    egui::Window::new("Ride").anchor(Align2::CENTER_BOTTOM, [0.0, -16.0]).title_bar(false).resizable(false).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            let place = if car == 0 { "Driver".into() } else { format!("Coach {car}, seat {}", seat + 1) };
+            ui.label(RichText::new(place).strong());
+            hand.ask(ui, true, "Next seat", "Key V", Ask::NextSeat);
+            drive(ui, yard, town, hand);
+            hand.ask(ui, yard.junction().is_some(), "Switch", "Sets the next junction ahead. Key X", Ask::Switch(None));
+            hand.ask(ui, true, "Get out", "Esc", Ask::Leave);
+        });
+        ui.label("Drag to look around.");
+    });
+}
+
+fn trains(ui: &mut egui::Ui, yard: &mut Yard, town: &Town, hand: &mut Hand) {
+    let n = yard.cars();
+    if n == 0 {
+        hand.ask(ui, !town.city.track().pieces.is_empty(), "Put a train on the track", "Key T", Ask::Train(3));
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.label("Coaches");
+        hand.ask(ui, n > 1, "−", "", Ask::Train(n - 1));
+        ui.label((n - 1).to_string());
+        hand.ask(ui, n < train::MOST, "+", "", Ask::Train(n + 1));
+        hand.ask(ui, true, "Put away", "Key T", Ask::Train(0));
+    });
+    ui.horizontal(|ui| drive(ui, yard, town, hand));
+    hand.ask(ui, true, "Ride in it", "Key F", Ask::Ride);
+}
+
+/// Starts and stops the train, and sets its speed.
+fn drive(ui: &mut egui::Ui, yard: &Yard, town: &Town, hand: &mut Hand) {
+    let (Some(t), Some(s)) = (&yard.train, town.city.train()) else { return };
+    hand.ask(ui, true, if t.running { "Stop" } else { "Go" }, "Space", Ask::Go);
+    let k = world::SCALE * 3.6;
+    let mut fast = s.speed * k;
+    ui.spacing_mut().slider_width = 80.0;
+    if ui.add(egui::Slider::new(&mut fast, 10.0..=90.0).step_by(5.0).suffix(" km/h")).changed() {
+        hand.asked.push(Ask::Speed(fast / k));
+    }
+}
+
+// ---- The track editor ----
 
 fn chips(ui: &mut egui::Ui, label: &str, now: &mut f64, list: &[(&str, f64)]) {
     ui.horizontal(|ui| {
@@ -82,87 +377,315 @@ fn chips(ui: &mut egui::Ui, label: &str, now: &mut f64, list: &[(&str, f64)]) {
     });
 }
 
-fn tools(ui: &mut egui::Ui, lay: &mut Lay, town: &Town, asked: &mut Vec<Ask>) {
-    let all = [(Tool::Straight, "Straight", 1), (Tool::Left, "Curve left", 2), (Tool::Right, "Curve right", 3), (Tool::Up, "Slope up", 4), (Tool::Down, "Slope down", 5), (Tool::Draw, "Draw freely", 6)];
-    egui::Grid::new("tools").show(ui, |ui| {
-        for (i, (tool, name, key)) in all.into_iter().enumerate() {
-            let button = egui::Button::selectable(lay.tool == tool, name).min_size([106.0, 28.0].into());
-            if ui.add(button).on_hover_text(format!("Key {key}")).clicked() {
-                asked.push(Ask::Tool(if lay.tool == tool { Tool::Look } else { tool }));
-            }
-            if i % 2 == 1 {
-                ui.end_row();
-            }
-        }
+/// A slider rounds what it shows, also when nobody touches it. That alone must
+/// not change a piece.
+fn moved(was: f64, now: f64, step: f64) -> bool {
+    (now - was).abs() > step * 0.5 + 1e-9
+}
+
+/// A length of track, in metres of the world.
+fn metres(ui: &mut egui::Ui, label: &str, mm: &mut f64, range: [f64; 2]) {
+    let was = *mm * world::SCALE;
+    let mut m = was;
+    let r = egui::Slider::new(&mut m, range[0] * world::SCALE..=range[1] * world::SCALE).fixed_decimals(1).suffix(" m");
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(r.clamping(egui::SliderClamping::Edits));
     });
-    let metres = |mm: f64| format!("{:.1} m", mm * world::SCALE);
-    match lay.tool {
-        Tool::Straight => chips(ui, "Length", &mut lay.length, &[("¼", 0.25), ("½", 0.5), ("1", 1.0), ("2", 2.0), ("4", 4.0)]),
-        Tool::Left | Tool::Right => {
-            chips(ui, "Curve", &mut lay.radius, &[("Tight", 240.0), ("Usual", 360.0), ("Wide", 600.0)]);
-            chips(ui, "Angle", &mut lay.angle, &[("15°", 15.0), ("30°", 30.0), ("45°", 45.0), ("90°", 90.0)]);
+    if moved(was, m, 0.1) {
+        *mm = m / world::SCALE;
+    }
+}
+
+fn slide(ui: &mut egui::Ui, label: &str, v: &mut f64, range: [f64; 2], step: f64, unit: &str) {
+    let mut now = *v;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        ui.add(egui::Slider::new(&mut now, range[0]..=range[1]).step_by(step).suffix(unit).clamping(egui::SliderClamping::Edits));
+    });
+    if moved(*v, now, step) {
+        *v = now;
+    }
+}
+
+fn long(ui: &mut egui::Ui, l: &mut Len, unit: f64) {
+    let was = l.mm(unit) / unit;
+    let mut now = was;
+    chips(ui, "Length", &mut now, &[("¼", 0.25), ("½", 0.5), ("1", 1.0), ("2", 2.0), ("4", 4.0), ("8", 8.0)]);
+    if now != was {
+        *l = Len::Units(now);
+    }
+    let mut mm = l.mm(unit);
+    metres(ui, "", &mut mm, [20.0, 2400.0]);
+    if (mm - l.mm(unit)).abs() > 1e-6 {
+        *l = Len::Mm(mm.round());
+    }
+}
+
+fn set(own: &mut Own, name: &str, was: f64, now: f64) {
+    if was != now {
+        own.insert(name.into(), now.into());
+    }
+}
+
+/// What a piece is: its size and its way.
+fn shape(ui: &mut egui::Ui, kind: &mut Kind, own: &mut Own, base: &Fields, unit: f64) {
+    let f = base.with(own);
+    let (mut radius, mut angle) = (f.radius, f.angle);
+    let round = |ui: &mut egui::Ui, radius: &mut f64| {
+        chips(ui, "Curve", radius, &[("Tight", 240.0), ("Usual", 360.0), ("Wide", 600.0)]);
+        metres(ui, "Radius", radius, [150.0, 2000.0]);
+    };
+    let turn = |ui: &mut egui::Ui, angle: &mut f64, most: f64| {
+        chips(ui, "Angle", angle, &[("15°", 15.0), ("30°", 30.0), ("45°", 45.0), ("90°", 90.0)]);
+        slide(ui, "", angle, [5.0, most], 1.0, "°");
+    };
+    let side = |ui: &mut egui::Ui, left: &mut bool| {
+        ui.horizontal(|ui| {
+            ui.label("To the");
+            ui.selectable_value(left, true, "left");
+            ui.selectable_value(left, false, "right");
+        });
+    };
+    match kind {
+        Kind::Straight { length, rise } => {
+            long(ui, length, unit);
+            metres(ui, "Climbs", rise, [-200.0, 200.0]);
         }
-        Tool::Up | Tool::Down => {
-            chips(ui, "Length", &mut lay.length, &[("2", 2.0), ("4", 4.0), ("8", 8.0)]);
-            let names = [15.0, 30.0, 60.0].map(|v| (metres(v), v));
-            chips(ui, "Height", &mut lay.rise, &names.each_ref().map(|(n, v)| (n.as_str(), *v)));
+        Kind::Curve { left, rise } => {
+            side(ui, left);
+            round(ui, &mut radius);
+            turn(ui, &mut angle, 180.0);
+            metres(ui, "Climbs", rise, [-200.0, 200.0]);
         }
+        Kind::Helix { left, turns, rise } => {
+            side(ui, left);
+            round(ui, &mut radius);
+            slide(ui, "Turns", turns, [0.5, 6.0], 0.25, "");
+            metres(ui, "Climbs each turn", rise, [-150.0, 150.0]);
+        }
+        Kind::Bridge { length, height } => {
+            long(ui, length, unit);
+            metres(ui, "Height", height, [10.0, 300.0]);
+        }
+        Kind::Junction { fork, length } => {
+            ui.horizontal(|ui| {
+                ui.label("Branch");
+                for (k, n) in [(track::Fork::Left, "left"), (track::Fork::Right, "right"), (track::Fork::Y, "both")] {
+                    ui.selectable_value(fork, k, n);
+                }
+            });
+            if *fork != track::Fork::Y {
+                long(ui, length, unit);
+            }
+            round(ui, &mut radius);
+            turn(ui, &mut angle, 90.0);
+        }
+        Kind::Form { form, left, length, gap, count, stops } => {
+            if form.has_side() {
+                side(ui, left);
+            }
+            long(ui, length, unit);
+            if form.has_gap() {
+                metres(ui, "Apart", gap, [38.0, 200.0]);
+            }
+            if *form == track::Form::Fan {
+                ui.horizontal(|ui| {
+                    ui.label("Tracks");
+                    ui.add(egui::Slider::new(count, 2..=8));
+                    ui.checkbox(stops, "buffer stops");
+                });
+            }
+            if *form == track::Form::ThreeWay {
+                round(ui, &mut radius);
+                turn(ui, &mut angle, 90.0);
+            }
+        }
+        Kind::Crossing { length, angle } => {
+            long(ui, length, unit);
+            slide(ui, "Angle", angle, [15.0, 165.0], 1.0, "°");
+        }
+        Kind::Station { length, sides, platform } => {
+            long(ui, length, unit);
+            ui.horizontal(|ui| {
+                ui.label("Platform");
+                for (k, n) in [(track::Sides::Left, "left"), (track::Sides::Right, "right"), (track::Sides::Both, "both")] {
+                    ui.selectable_value(sides, k, n);
+                }
+            });
+            metres(ui, "Width", platform, [15.0, 120.0]);
+        }
+        Kind::Buffer { length } => long(ui, length, unit),
+        Kind::Path { .. } => _ = ui.label("Drawn by hand."),
+        Kind::Link { .. } => _ = ui.label("Bends from one end to another."),
         _ => {}
     }
+    set(own, "radius", f.radius, radius);
+    set(own, "angle", f.angle, angle);
+}
+
+/// How track looks, for any number of pieces.
+fn looks(ui: &mut egui::Ui, own: &mut Own, base: &Fields, leans: bool) {
+    let f = base.with(own);
+    let (mut gauge, mut lanes, mut spacing, mut ties, mut ballast) = (f.gauge, f.lanes, f.spacing, f.ties, f.ballast);
+    chips(ui, "Gauge", &mut gauge, &[("Narrow", 12.0), ("Usual", 16.5), ("Broad", 21.0)]);
+    if gauge != f.gauge {
+        own.insert("gauge".into(), gauge.into());
+        // The bed is as much wider as the rails are.
+        own.insert("width".into(), (base.width + gauge - base.gauge).into());
+    }
     ui.horizontal(|ui| {
-        let open = town.city.solved().open.len();
-        if ui.add_enabled(open > 1, egui::Button::new("Close the gap")).on_hover_text("Joins the two ends that belong together best. Key C").clicked() {
-            asked.push(Ask::Close);
-        }
-        let last = lay.chosen.is_some() || lay.end.is_some();
-        if ui.add_enabled(last, egui::Button::new(if lay.chosen.is_some() { "Remove" } else { "Take back" })).on_hover_text("Key Delete").clicked() {
-            asked.push(Ask::Remove);
+        ui.label("Tracks side by side");
+        for n in 1..=4 {
+            ui.selectable_value(&mut lanes, n, n.to_string());
         }
     });
-    if town.city.track().pieces.is_empty() && ui.button("Lay an example circuit").clicked() {
-        asked.push(Ask::Example);
+    if lanes != f.lanes {
+        own.insert("lanes".into(), lanes.into());
     }
-    if let Some(p) = lay.chosen.and_then(|id| town.city.track().piece(id)) {
-        ui.label(town.city.track().name(p));
+    if lanes > 1 {
+        metres(ui, "Apart", &mut spacing, [40.0, 120.0]);
+        set(own, "spacing", f.spacing, spacing);
+    }
+    slide(ui, "Sleepers every", &mut ties, [5.0, 20.0], 1.0, " mm");
+    set(own, "ties", f.ties, ties);
+    ui.checkbox(&mut ballast, "Gravel bed");
+    if ballast != f.ballast {
+        own.insert("ballast".into(), ballast.into());
+    }
+    if leans {
+        let was = own.get("tilt").and_then(|t| t.get(0)).and_then(|v| v.as_f64()).unwrap_or(0.0);
+        let mut lean = was;
+        slide(ui, "Leans to the left", &mut lean, [-30.0, 30.0], 1.0, "°");
+        if lean == 0.0 && was != 0.0 {
+            own.remove("tilt");
+        } else if lean != was {
+            own.insert("tilt".into(), vec![lean, lean].into());
+        }
+    }
+    for (k, name) in ["Bed", "Rails", "Sleepers"].into_iter().enumerate() {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.add_sized([46.0, 16.0], egui::Label::new(name));
+            for (i, (name, [r, g, b])) in kit::PALETTE.iter().enumerate() {
+                let (rect, c) = ui.allocate_exact_size(egui::vec2(13.0, 16.0), egui::Sense::click());
+                ui.painter().rect_filled(rect, 2.0, Color32::from_rgb((r * 255.0) as u8, (g * 255.0) as u8, (b * 255.0) as u8));
+                if f.colors[k] as usize == i {
+                    ui.painter().rect_stroke(rect, 2.0, egui::Stroke::new(2.0, Color32::WHITE), egui::StrokeKind::Outside);
+                }
+                if c.on_hover_text(*name).clicked() {
+                    let mut all = f.colors;
+                    all[k] = i as u8;
+                    own.insert("colors".into(), all.to_vec().into());
+                }
+            }
+        });
     }
 }
 
-fn trains(ui: &mut egui::Ui, yard: &mut Yard, town: &Town, asked: &mut Vec<Ask>) {
-    let n = yard.cars();
-    if n == 0 {
-        if ui.add_enabled(!town.city.track().pieces.is_empty(), egui::Button::new("Put a train on the track")).on_hover_text("Key T").clicked() {
-            asked.push(Ask::Train(3));
-        }
+/// The window for what is chosen, or for what is about to be laid.
+fn editor(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &mut Lay, hand: &mut Hand) {
+    let track = town.city.track();
+    let (base, unit) = (&track.fields, track.unit);
+    let leans = |k: &Kind| matches!(k, Kind::Straight { .. } | Kind::Curve { .. } | Kind::Helix { .. } | Kind::Bridge { .. } | Kind::Path { closed: false, .. } | Kind::Link { .. });
+    let chosen: Vec<&Piece> = lay.chosen.iter().filter_map(|id| track.piece(*id)).collect();
+    if chosen.is_empty() && lay.tool != Tool::Piece {
         return;
     }
-    ui.horizontal(|ui| {
-        ui.label("Coaches");
-        if ui.add_enabled(n > 1, egui::Button::new("−")).clicked() {
-            asked.push(Ask::Train(n - 1));
-        }
-        ui.label((n - 1).to_string());
-        if ui.add_enabled(n < train::MOST, egui::Button::new("+")).clicked() {
-            asked.push(Ask::Train(n + 1));
-        }
-        if ui.button("Put away").clicked() {
-            asked.push(Ask::Train(0));
-        }
+    let high = ctx.content_rect().height() - 90.0;
+    egui::Window::new("Track editor").default_pos([ctx.content_rect().right() - 312.0, 12.0]).default_width(290.0).resizable(false).max_height(high).show(ctx, |ui| {
+        ui.spacing_mut().slider_width = 110.0;
+        egui::ScrollArea::vertical().max_height(high - 40.0).min_scrolled_height(high - 40.0).show(ui, |ui| match chosen[..] {
+            [] => {
+                let piece = Piece { id: 0, kind: lay.kind.clone(), on: None, at: default(), yaw: 0.0, own: lay.own.clone() };
+                ui.label(RichText::new(format!("Next: {}", track.name(&piece))).strong());
+                let can = leans(&lay.kind);
+                let Lay { kind, own, .. } = lay;
+                shape(ui, kind, own, base, unit);
+                ui.separator();
+                looks(ui, own, base, can);
+                if !own.is_empty() && ui.button("Back to usual").clicked() {
+                    own.clear();
+                }
+            }
+            [first, ..] => {
+                let title = if let [p] = chosen[..] { track.name(p) } else { format!("{} pieces", chosen.len()) };
+                ui.label(RichText::new(title).strong());
+                let (mut kind, mut own) = (first.kind.clone(), first.own.clone());
+                if let [p] = chosen[..] {
+                    let n = town.city.solved().piece(p.id).map_or(1, sim::ways);
+                    if n > 1 {
+                        ui.horizontal(|ui| {
+                            let now = town.city.switches().get(&p.id).copied().unwrap_or(0) % n;
+                            ui.label(format!("Set to way {} of {n}", now + 1));
+                            hand.ask(ui, true, "Switch", "Key X", Ask::Switch(Some(p.id)));
+                        });
+                    }
+                    shape(ui, &mut kind, &mut own, base, unit);
+                    ui.separator();
+                }
+                looks(ui, &mut own, base, chosen.iter().all(|p| leans(&p.kind)));
+                if kind != first.kind || own != first.own {
+                    // For many pieces, only what was changed just now.
+                    let edit = |p: &&Piece| {
+                        let mut new = p.own.clone();
+                        for (k, v) in own.iter().filter(|(k, v)| first.own.get(*k) != Some(v)) {
+                            new.insert(k.clone(), v.clone());
+                        }
+                        first.own.keys().filter(|k| !own.contains_key(*k)).for_each(|k| _ = new.remove(k));
+                        (p.id, if p.id == first.id { kind.clone() } else { p.kind.clone() }, new)
+                    };
+                    hand.asked.push(Ask::Edit(chosen.iter().map(edit).collect(), memory.stroke));
+                }
+                ui.separator();
+                ui.horizontal_wrapped(|ui| {
+                    hand.ask(ui, true, "Copy", "Cmd C", Ask::Copy);
+                    hand.ask(ui, true, "Cut", "Cmd X", Ask::Cut);
+                    hand.ask(ui, true, "Duplicate", "Cmd D", Ask::Duplicate);
+                    hand.ask(ui, true, "Turn", "Key R", Ask::Turn(-15.0));
+                    hand.ask(ui, true, "Remove", "Delete", Ask::Remove);
+                    hand.ask(ui, true, "All connected", "Key L", Ask::Connected);
+                    if chosen.len() == 1 {
+                        hand.ask(ui, true, "Lay more like it", "", Ask::Like(first.id));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let r = ui.add(egui::TextEdit::singleline(&mut memory.print).hint_text("Name of a blueprint").desired_width(150.0));
+                    hand.mark("Blueprint", &r);
+                    if hand.button(ui, !memory.print.trim().is_empty(), "Keep", "Puts a copy into your toolbox") {
+                        hand.asked.push(Ask::Keep(std::mem::take(&mut memory.print)));
+                    }
+                });
+            }
+        });
     });
-    ui.horizontal(|ui| drive(ui, yard, asked));
-    if ui.button("Ride in it (F)").clicked() {
-        asked.push(Ask::Ride);
-    }
 }
 
-/// Starts and stops the train, and sets its speed.
-fn drive(ui: &mut egui::Ui, yard: &mut Yard, asked: &mut Vec<Ask>) {
-    let Some(t) = &mut yard.train else { return };
-    if ui.button(if t.running { "Stop" } else { "Go" }).on_hover_text("Space").clicked() {
-        asked.push(Ask::Go);
-    }
-    let k = world::SCALE * 3.6;
-    let mut fast = t.cruise * k;
-    if ui.add(egui::Slider::new(&mut fast, 10.0..=90.0).step_by(5.0).suffix(" km/h")).changed() {
-        t.cruise = fast / k;
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn looking_at_a_piece_does_not_change_it() {
+        let city = world::City::default();
+        let mut base = city.track().fields.clone();
+        // Values between the steps of the sliders, and outside of them.
+        for (radius, angle) in [(base.radius, base.angle), (333.3, 22.5), (2600.0, 179.7)] {
+            (base.radius, base.angle, base.spacing, base.lanes, base.ties) = (radius, angle, 47.77, 2, 8.3);
+            for item in &Kit::new(city.track()).items {
+                let (mut kind, mut own) = (item.kind.clone(), Own::new());
+                own.insert("tilt".into(), vec![7.3, 7.3].into());
+                let was = own.clone();
+                let ctx = egui::Context::default();
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(default(), |ui| {
+                        shape(ui, &mut kind, &mut own, &base, city.track().unit);
+                        looks(ui, &mut own, &base, true);
+                    });
+                    out.textures_delta.clear();
+                }
+                assert_eq!((kind, own), (item.kind.clone(), was), "{}", item.name);
+            }
+        }
     }
 }

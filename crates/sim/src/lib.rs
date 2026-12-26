@@ -2,17 +2,24 @@
 //! seconds. Knows nothing about graphics.
 
 use glam::DVec3;
-use std::collections::{HashMap, VecDeque};
-use track::{End, INSIDE, Route, Solved, Spot};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::sync::Arc;
+use track::{End, INSIDE, Solid, Solved, Spot};
 
-/// One way through one piece: the piece, and which of its ways.
-type Key = (u32, usize);
+/// How junctions are set: which of the ways from an end is taken. Those that
+/// are not listed take their first one.
+pub type Switches = BTreeMap<u32, usize>;
+
+/// One way through one piece: the piece, which of its ways, and which of the
+/// tracks that lie side by side in it.
+type Key = (u32, usize, usize);
 
 /// Track as trains see it: ways, and what they lead to.
 #[derive(Default)]
 pub struct Rails {
-    ways: HashMap<Key, Route>,
+    pieces: HashMap<u32, Arc<Solid>>,
     joined: HashMap<End, End>,
+    switches: Switches,
 }
 
 /// A way that a train is on. Forward is from its first to its second end.
@@ -30,41 +37,107 @@ impl Leg {
 }
 
 impl Rails {
-    pub fn new(solved: &Solved) -> Self {
-        let ways = solved.pieces.iter().flat_map(|p| p.routes.iter().enumerate().map(|(i, r)| ((p.id, i), r.clone()))).filter(|w| w.1.length() > 0.0).collect();
+    pub fn new(solved: &Solved, switches: &Switches) -> Self {
+        let pieces = solved.pieces.iter().map(|p| (p.id, p.clone())).collect();
         let joined = solved.joints.iter().flat_map(|(a, b)| [(*a, *b), (*b, *a)]).collect();
-        Self { ways, joined }
+        Self { pieces, joined, switches: switches.clone() }
     }
 
     fn leg(&self, way: Key, forward: bool) -> Option<Leg> {
-        Some(Leg { way, forward, long: self.ways.get(&way)?.length() })
+        let p = self.pieces.get(&way.0)?;
+        let long = p.routes.get(way.1).filter(|_| way.2 < p.lanes)?.length();
+        (long > 0.0).then_some(Leg { way, forward, long })
+    }
+
+    /// The ways on from an end of a piece.
+    fn ways(&self, from: End) -> Vec<Leg> {
+        let Some(p) = self.pieces.get(&from.0) else { return vec![] };
+        let (end, lane) = (p.end(from.1), p.lane(from.1));
+        let one = |(i, r): (usize, &track::Route)| {
+            let k = r.ends?.iter().position(|e| *e == end)?;
+            self.leg((from.0, i, lane), k == 0)
+        };
+        p.routes.iter().enumerate().filter_map(one).collect()
     }
 
     /// Where a train gets to after a leg, if the track goes on.
     fn next(&self, leg: Leg) -> Option<Leg> {
+        let to = match self.after(leg) {
+            After::Itself => return Some(leg),
+            After::Nothing => return None,
+            After::Track(e) => e,
+        };
+        let ways = self.ways(to);
+        let set = self.switches.get(&to.0).copied().unwrap_or(0);
+        ways.get(set % ways.len().max(1)).copied()
+    }
+
+    /// Whether one leg can follow another, however the switches are set.
+    fn leads(&self, a: Leg, b: Leg) -> bool {
+        match self.after(a) {
+            After::Itself => a == b,
+            After::Nothing => false,
+            After::Track(e) => self.ways(e).contains(&b),
+        }
+    }
+
+    fn after(&self, leg: Leg) -> After {
+        let Some(p) = self.pieces.get(&leg.way.0) else { return After::Nothing };
         // A closed path leads to itself.
-        let Some(ends) = self.ways.get(&leg.way)?.ends else { return Some(leg) };
+        let Some(ends) = p.routes[leg.way.1].ends else { return After::Itself };
         let out = ends[leg.forward as usize];
         if out == INSIDE {
-            return None;
+            return After::Nothing;
         }
-        let to = self.joined.get(&End(leg.way.0, out))?;
-        // The first way there is. Switches will choose here.
-        (0..).map_while(|i| self.ways.get(&(to.0, i)).map(|r| (i, r))).find_map(|(i, r)| {
-            let k = r.ends?.iter().position(|e| *e == to.1)?;
-            self.leg((to.0, i), k == 0)
-        })
+        self.joined.get(&End(p.id, leg.way.2 * p.centers.len() + out)).map_or(After::Nothing, |e| After::Track(*e))
+    }
+
+    /// The part of its way that a train takes, from each end of a junction
+    /// where it has a choice.
+    pub fn choices(&self, piece: u32) -> Vec<Vec<DVec3>> {
+        let Some(p) = self.pieces.get(&piece) else { return vec![] };
+        let set = self.switches.get(&piece).copied().unwrap_or(0);
+        let from = |k: usize| {
+            let ways = self.ways(End(piece, k));
+            let leg = *ways.get(set % ways.len().max(1)).filter(|_| ways.len() > 1)?;
+            Some((0..=16).map(|i| self.spot(leg, leg.long * i as f64 / 16.0).p).collect())
+        };
+        (0..p.centers.len()).filter_map(from).collect()
     }
 
     fn spot(&self, leg: Leg, s: f64) -> Spot {
-        let r = &self.ways[&leg.way];
-        if leg.forward {
-            r.spot(s)
-        } else {
-            let q = r.spot(leg.long - s);
-            Spot { t: -q.t, s, ..q }
+        let p = &self.pieces[&leg.way.0];
+        let r = &p.routes[leg.way.1];
+        let mut q = r.spot(if leg.forward { s } else { leg.long - s });
+        if p.lanes > 1 {
+            // Beside the middle, as far as its two ends are.
+            let off = |last: bool| {
+                let middle = if last { r.spots[r.spots.len() - 1] } else { r.spots[0] };
+                let port = r.ends.and_then(|e| p.ports.get(leg.way.2 * p.centers.len() + e[last as usize]));
+                port.map_or(p.fields.lanes_at()[leg.way.2], |q| (q.pos - middle.p).dot(middle.left()))
+            };
+            let (a, b) = (off(false), off(true));
+            q.p = q.at(a + (b - a) * (q.s / leg.long), 0.0);
         }
+        if !leg.forward {
+            (q.t, q.s) = (-q.t, s);
+        }
+        q
     }
+}
+
+/// How many ways a train can take at a junction. One if there is no choice.
+pub fn ways(piece: &Solid) -> usize {
+    let from = |k: usize| piece.routes.iter().filter(|r| r.ends.is_some_and(|e| e.contains(&k))).count();
+    (0..piece.centers.len()).map(from).max().unwrap_or(1).max(1)
+}
+
+enum After {
+    /// Around and around.
+    Itself,
+    Nothing,
+    /// In at this end.
+    Track(End),
 }
 
 /// The sizes of a vehicle.
@@ -110,7 +183,7 @@ pub struct Train {
 impl Train {
     /// Puts a train on a piece, reaching back over the pieces before it.
     pub fn new(rails: &Rails, piece: u32, cars: Vec<Car>) -> Result<Self, String> {
-        let leg = rails.leg((piece, 0), true).ok_or("There is no track there.")?;
+        let leg = rails.leg((piece, 0, 0), true).ok_or("There is no track there.")?;
         let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, cruise: 140.0, pull: 25.0, running: true };
         t.settle(rails)?;
         Ok(t)
@@ -218,7 +291,7 @@ impl Train {
         let gone = "The track under the train is gone.";
         let under: Vec<Leg> = self.under().copied().collect();
         let same = |l: &Leg| rails.leg(l.way, l.forward).is_some_and(|n| (n.long - l.long).abs() < 1e-6);
-        let whole = under.iter().all(same) && under.windows(2).all(|w| rails.next(w[0]) == Some(w[1]) || rails.next(w[1].back()) == Some(w[0].back()));
+        let whole = under.iter().all(same) && under.windows(2).all(|w| rails.leads(w[0], w[1]));
         if under.is_empty() || !whole {
             return Err(gone.into());
         }
@@ -246,6 +319,24 @@ impl Train {
         unreachable!("a train always has a leg")
     }
 
+    /// The piece under its middle.
+    pub fn piece(&self) -> u32 {
+        let under: Vec<&Leg> = self.under().collect();
+        under.get(under.len() / 2).map_or(self.legs[0].way.0, |l| l.way.0)
+    }
+
+    /// The next junction in the way it runs, where it has a choice.
+    pub fn junction(&self, rails: &Rails) -> Option<u32> {
+        let mut leg = if self.backwards { self.under().next()?.back() } else { *self.under().last()? };
+        for _ in 0..60 {
+            if let After::Track(e) = rails.after(leg) && rails.ways(e).len() > 1 {
+                return Some(e.0);
+            }
+            leg = rails.next(leg)?;
+        }
+        None
+    }
+
     /// Where its vehicles are, the first one first.
     pub fn poses(&self, rails: &Rails) -> Vec<Pose> {
         let mut at = self.front;
@@ -266,7 +357,7 @@ impl Train {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use track::{Attach, Kind, Len, Point, System, Track};
+    use track::{Attach, Fork, Kind, Len, Point, System, Track};
 
     const CAR: Car = Car { long: 74.0, base: 33.0 };
 
@@ -277,6 +368,9 @@ mod tests {
             t.add(k, on, DVec3::ZERO, 0.0);
         }
         t
+    }
+    fn lay(t: &Track) -> Rails {
+        Rails::new(&t.solve(), &Switches::new())
     }
     fn straight(u: f64) -> Kind {
         Kind::Straight { length: Len::Units(u), rise: 0.0 }
@@ -311,7 +405,7 @@ mod tests {
     #[test]
     fn it_runs_around_a_circuit() {
         let t = circle();
-        let rails = Rails::new(&t.solve());
+        let rails = lay(&t);
         let mut train = Train::new(&rails, 1, vec![CAR; 4]).unwrap();
         // More than three times around, and it remembers little of it.
         let way = run(&mut train, &rails, 60.0);
@@ -328,7 +422,7 @@ mod tests {
         // The second half runs the other way through its pieces.
         let mut t = chain([straight(4.0), straight(2.0)]);
         t.add(straight(4.0), Some(Attach { to: End(2, 1), mine: 1 }), DVec3::ZERO, 0.0);
-        let rails = Rails::new(&t.solve());
+        let rails = lay(&t);
         let mut train = Train::new(&rails, 1, vec![CAR; 3]).unwrap();
         let (mut low, mut high) = (f64::MAX, f64::MIN);
         for _ in 0..8 {
@@ -351,38 +445,70 @@ mod tests {
     #[test]
     fn it_runs_on_a_closed_path() {
         let points = [[0.0, 0.0], [600.0, 0.0], [900.0, 500.0], [300.0, 900.0], [-300.0, 500.0]].map(|[x, y]| Point { at: DVec3::new(x, y, 0.0), tilt: None }).into();
-        let rails = Rails::new(&chain([Kind::Path { points, closed: true }]).solve());
+        let rails = lay(&chain([Kind::Path { points, closed: true }]));
         let mut train = Train::new(&rails, 1, vec![CAR; 3]).unwrap();
         assert!(run(&mut train, &rails, 60.0) > 6000.0);
     }
 
     #[test]
+    fn switches_choose_the_way() {
+        let mut t = chain([straight(4.0), Kind::Junction { fork: Fork::Left, length: Len::Units(1.0) }, straight(4.0)]);
+        t.add(straight(4.0), Some(Attach { to: End(2, 2), mine: 0 }), DVec3::ZERO, 0.0);
+        let solved = t.solve();
+        assert_eq!((ways(&solved.pieces[0]), ways(&solved.pieces[1])), (1, 2));
+        for (set, goal) in [(0, 3), (1, 4)] {
+            let rails = Rails::new(&solved, &Switches::from([(2, set)]));
+            assert_eq!(rails.choices(2).len(), 1);
+            let mut train = Train::new(&rails, 1, vec![CAR; 2]).unwrap();
+            assert_eq!(train.junction(&rails), Some(2));
+            run(&mut train, &rails, 7.0);
+            assert_eq!(train.piece(), goal);
+            // Thrown under the train, or behind it, a switch does not lose it.
+            train.stay(&Rails::new(&solved, &Switches::from([(2, 1 - set)]))).unwrap();
+        }
+    }
+
+    #[test]
+    fn it_keeps_to_its_track_where_there_are_two() {
+        let mut t = circle();
+        t.pieces.iter_mut().for_each(|p| _ = p.own.insert("lanes".into(), 2.into()));
+        let rails = lay(&t);
+        let mut train = Train::new(&rails, 1, vec![CAR; 3]).unwrap();
+        run(&mut train, &rails, 30.0);
+        // The left one, which is on the inside.
+        for p in train.poses(&rails) {
+            let r = p.at.distance(DVec3::Y * 360.0);
+            assert!((332.0..=335.5).contains(&r), "{r}");
+        }
+    }
+
+    #[test]
     fn it_needs_room() {
-        let rails = Rails::new(&chain([straight(1.0)]).solve());
+        let rails = lay(&chain([straight(1.0)]));
         assert!(Train::new(&rails, 1, vec![CAR; 2]).is_ok());
         assert!(Train::new(&rails, 1, vec![CAR; 3]).is_err());
         assert!(Train::new(&rails, 7, vec![CAR]).is_err());
-        let rails = Rails::new(&circle().solve());
+        let rails = lay(&circle());
         assert!(Train::new(&rails, 1, vec![CAR; 40]).is_err());
     }
 
     #[test]
     fn it_stays_when_the_track_changes_elsewhere() {
         let mut t = circle();
-        let rails = Rails::new(&t.solve());
+        let rails = lay(&t);
         let mut train = Train::new(&rails, 4, vec![CAR; 2]).unwrap();
         run(&mut train, &rails, 3.0);
         let before = train.poses(&rails);
         let under: Vec<u32> = train.under().map(|l| l.way.0).collect();
         let far = (1..=12).find(|i| !under.contains(i)).unwrap();
         t.remove(&[far]);
-        let rails = Rails::new(&t.solve());
+        let rails = lay(&t);
         train.stay(&rails).unwrap();
         assert!(before.iter().zip(train.poses(&rails)).all(|(a, b)| a.at.distance(b.at) < 1e-6));
         // It now finds an end on both sides.
         run(&mut train, &rails, 60.0);
         let under: Vec<u32> = train.under().map(|l| l.way.0).collect();
         t.remove(&under);
-        assert!(train.stay(&Rails::new(&t.solve())).is_err());
+        assert!(train.stay(&lay(&t)).is_err());
     }
 }

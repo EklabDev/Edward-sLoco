@@ -7,11 +7,19 @@
 //!     press / release   the left button
 //!     click
 //!     key NAME          such as KeyF, Digit1, Enter
+//!     cmd NAME          a key together with Cmd
+//!     down NAME / up NAME
 //!     hold NAME SECONDS
+//!     type WORDS
+//!     on BUTTON         the mouse to a button with this name
 //!     scroll NOTCHES
 //!     wait SECONDS
 //!     shot FILE.png
-//!     expect pieces N | open N | cars N | riding | sky | moving
+//!     expect pieces N | open N | cars N | chosen N | way N | same | changed | riding | sky | moving
+//!     mark              remembers the city for `same` and `changed`
+//!     open FILE.json    a city from anywhere
+//!     clock             begins to measure frames, as fast as they can be
+//!     clock WORDS       tells how long they took since then
 //!     # a remark
 
 use crate::Town;
@@ -30,6 +38,11 @@ use std::collections::VecDeque;
 enum Order {
     Over(f32, f32),
     At(f32, f32),
+    On(String),
+    Type(String),
+    Mark,
+    Open(String),
+    Clock(Option<String>),
     Train,
     Button(bool),
     Key(KeyCode, bool),
@@ -45,11 +58,14 @@ pub struct Script {
     until: f32,
     /// A picture is on its way.
     shooting: bool,
+    mark: String,
+    /// How long each frame took, in milliseconds.
+    frames: Option<Vec<f32>>,
 }
 
-const KEYS: [KeyCode; 27] = {
+const KEYS: [KeyCode; 34] = {
     use KeyCode::*;
-    [KeyA, KeyC, KeyD, KeyE, KeyF, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
+    [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
 };
 
 impl Script {
@@ -70,17 +86,26 @@ impl Script {
                 ["release"] => vec![Order::Button(false)],
                 ["click"] => vec![Order::Button(true), Order::Button(false)],
                 ["key", k] => vec![Order::Key(key(k)?, true), Order::Key(key(k)?, false)],
+                ["cmd", k] => vec![Order::Key(KeyCode::SuperLeft, true), Order::Key(key(k)?, true), Order::Key(key(k)?, false), Order::Key(KeyCode::SuperLeft, false)],
+                ["down", k] => vec![Order::Key(key(k)?, true)],
+                ["up", k] => vec![Order::Key(key(k)?, false)],
+                ["type", ..] => vec![Order::Type(line[5..].into())],
+                ["on", ..] => vec![Order::On(line[3..].into())],
+                ["open", file] => vec![Order::Open(file.into())],
+                ["clock"] => vec![Order::Clock(None)],
+                ["clock", ..] => vec![Order::Clock(Some(line[6..].into()))],
+                ["mark"] => vec![Order::Mark],
                 ["hold", k, s] => vec![Order::Key(key(k)?, true), Order::Wait(n(s)?), Order::Key(key(k)?, false)],
                 ["scroll", s] => vec![Order::Scroll(n(s)?)],
                 ["wait", s] => vec![Order::Wait(n(s)?)],
                 ["shot", file] => vec![Order::Shot(file.into())],
-                ["expect", what @ ("riding" | "sky" | "moving")] => vec![Order::Expect(what.into(), 0)],
-                ["expect", what @ ("pieces" | "open" | "cars"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
+                ["expect", what @ ("riding" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
+                ["expect", what @ ("pieces" | "open" | "cars" | "chosen" | "way"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
                 _ => return Err(bad()),
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
         }
-        Ok(Self { orders, until: 0.0, shooting: false })
+        Ok(Self { orders, until: 0.0, shooting: false, mark: String::new(), frames: None })
     }
 }
 
@@ -88,12 +113,16 @@ pub struct Play(pub Script);
 
 impl Plugin for Play {
     fn build(&self, app: &mut App) {
-        app.insert_resource(self.0.clone()).add_systems(First, play);
+        // Its own folder, away from the cities of the player.
+        let folder = std::env::temp_dir().join(format!("trackgame-play-{}", std::process::id()));
+        app.insert_resource(crate::files::Folder(folder)).insert_resource(self.0.clone()).add_systems(First, play);
     }
 }
 
 #[derive(SystemParam)]
 struct Hands<'w> {
+    lay: Res<'w, crate::lay::Lay>,
+    marks: Res<'w, crate::ui::Marks>,
     moved: MessageWriter<'w, CursorMoved>,
     button: MessageWriter<'w, MouseButtonInput>,
     key: MessageWriter<'w, KeyboardInput>,
@@ -111,12 +140,16 @@ impl Hands<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>>, frame: Res<bevy::diagnostic::FrameCount>, window: Single<Entity, With<PrimaryWindow>>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut hands: Hands, town: Res<Town>, yard: Res<Yard>, view: Res<View>, mut exit: MessageWriter<AppExit>) {
+fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>>, frame: Res<bevy::diagnostic::FrameCount>, mut window: Single<(Entity, &mut Window), With<PrimaryWindow>>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut hands: Hands, mut town: ResMut<Town>, yard: Res<Yard>, view: Res<View>, mut exit: MessageWriter<AppExit>) {
     let now = time.elapsed_secs();
+    if let Some(f) = &mut script.frames {
+        f.push(time.delta_secs() * 1000.0);
+    }
     // A few frames for each order, as for a person.
     if script.shooting || now < script.until || frame.0 < 10 || !frame.0.is_multiple_of(3) {
         return;
     }
+    let (window, look) = &mut *window;
     let window = *window;
     let Some((line, order)) = script.orders.pop_front() else {
         exit.write(AppExit::Success);
@@ -138,6 +171,37 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
             }
         }
         Order::At(x, y) => hands.point(window, Vec2::new(x, y)),
+        Order::On(name) => match hands.marks.0.get(&name).copied() {
+            Some(p) => hands.point(window, p),
+            None => fail(format!("there is no button \"{name}\"")),
+        },
+        Order::Type(words) => {
+            for c in words.chars() {
+                let text: String = c.into();
+                for down in [true, false] {
+                    let k = KeyboardInput { key_code: KeyCode::KeyB, logical_key: Key::Character(text.as_str().into()), state: state(down), text: down.then(|| text.as_str().into()), repeat: false, window };
+                    hands.all.write(k.clone().into());
+                    hands.key.write(k);
+                }
+            }
+        }
+        Order::Open(file) => match std::fs::read_to_string(&file).map_err(|e| e.to_string()).and_then(|t| world::City::load(&t)) {
+            Ok(c) => town.city.become_city(c),
+            Err(e) => fail(e),
+        },
+        Order::Clock(None) => {
+            look.present_mode = bevy::window::PresentMode::AutoNoVsync;
+            script.frames = Some(vec![]);
+        }
+        Order::Clock(Some(what)) => match script.frames.take() {
+            Some(mut f) if !f.is_empty() => {
+                f.sort_by(f32::total_cmp);
+                let at = |k: f32| f[((f.len() - 1) as f32 * k) as usize];
+                info!("{what}: {} frames, usually {:.1} ms, 19 of 20 within {:.1} ms, slowest {:.1} ms", f.len(), at(0.5), at(0.95), at(1.0));
+            }
+            _ => fail("the clock was not started".into()),
+        },
+        Order::Mark => script.mark = town.city.save(),
         Order::Button(down) => {
             let b = MouseButtonInput { button: MouseButton::Left, state: state(down), window };
             hands.all.write(b.into());
@@ -165,6 +229,10 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 "pieces" => solved.pieces.len(),
                 "open" => solved.open.len(),
                 "cars" => yard.cars(),
+                "chosen" => hands.lay.chosen.len(),
+                "way" => town.city.switches().values().next().copied().unwrap_or(0),
+                "changed" => (town.city.save() == script.mark) as usize,
+                "same" => (town.city.save() != script.mark) as usize,
                 "riding" => (*view == View::Sky) as usize,
                 "sky" => (*view != View::Sky) as usize,
                 _ => yard.train.as_ref().is_none_or(|t| t.speed() < 1.0) as usize,

@@ -64,7 +64,7 @@ fn setup(mut commands: Commands, sky: Res<Sky>) {
 
 fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sky>, yard: Res<Yard>, mut town: ResMut<Town>, time: Res<Time<Real>>) {
     for a in asked.read() {
-        match *a {
+        match a {
             Ask::Ride if yard.cars() > 0 => *view = View::Seat { car: 0, seat: 0, yaw: 0.0, pitch: 0.0 },
             Ask::Ride => town.say(&time, "Put a train on the track first.", true),
             Ask::NextSeat => {
@@ -107,7 +107,7 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
         if mouse.pressed(MouseButton::Right) {
             aim.yaw -= pointer.by.x * 0.006;
             aim.pitch += pointer.by.y * 0.005;
-        } else if mouse.pressed(MouseButton::Middle) || lay.grabs() && mouse.pressed(MouseButton::Left) {
+        } else if mouse.pressed(MouseButton::Middle) || lay.pans() && mouse.pressed(MouseButton::Left) {
             // The ground stays under the mouse, more or less.
             by -= pointer.by * aim.far * 0.0011 * Vec2::new(1.0, 1.0 / aim.pitch.sin().max(0.35));
         }

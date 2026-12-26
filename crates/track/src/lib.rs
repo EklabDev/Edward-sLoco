@@ -21,6 +21,7 @@ pub type Own = Map<String, Value>;
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{PI, TAU};
+use std::sync::Arc;
 
 pub use ways::{Course, Form, INSIDE, Stop};
 
@@ -391,7 +392,7 @@ impl Port {
         DVec3::new(self.yaw.to_radians().cos() * c, self.yaw.to_radians().sin() * c, s)
     }
     /// Whether another end fits on this one.
-    fn meets(&self, o: &Port) -> bool {
+    pub fn meets(&self, o: &Port) -> bool {
         self.pos.distance(o.pos) < 0.3 && between(self.yaw + 180.0, o.yaw).abs() < 0.5 && (self.pitch + o.pitch).abs() < 0.5
     }
 }
@@ -475,6 +476,12 @@ impl Default for Track {
     }
 }
 
+/// Where a piece is in a list. Lists are nearly always in the order of their
+/// ids, and otherwise it takes a little longer.
+fn place<T>(list: &[T], id: u32, of: impl Fn(&T) -> u32) -> Option<usize> {
+    list.binary_search_by_key(&id, &of).ok().or_else(|| if list.is_sorted_by_key(&of) { None } else { list.iter().position(|p| of(p) == id) })
+}
+
 impl Track {
     pub fn new(system: System) -> Self {
         let fields = system.fields();
@@ -490,11 +497,17 @@ impl Track {
         }
     }
 
+    /// The same settings, without any pieces.
+    pub fn clone_empty(&self) -> Self {
+        Self { pieces: vec![], moved: self.moved.clone(), system: self.system.clone(), fields: self.fields.clone(), ..*self }
+    }
+
     pub fn piece(&self, id: u32) -> Option<&Piece> {
-        self.pieces.iter().find(|p| p.id == id)
+        self.pieces.get(place(&self.pieces, id, |p| p.id)?)
     }
     pub fn piece_mut(&mut self, id: u32) -> Option<&mut Piece> {
-        self.pieces.iter_mut().find(|p| p.id == id)
+        let i = place(&self.pieces, id, |p| p.id)?;
+        self.pieces.get_mut(i)
     }
     pub fn fields_of(&self, p: &Piece) -> Fields {
         self.fields.with(&p.own)
@@ -580,7 +593,7 @@ impl Track {
         Ok(())
     }
 
-    fn check_piece(&self, p: &Piece) -> Result<(), String> {
+    pub fn check_piece(&self, p: &Piece) -> Result<(), String> {
         let f = self.fields_of(p);
         f.check()?;
         let long = |l: Len| {
@@ -765,7 +778,7 @@ impl Spot {
 }
 
 /// One way through a piece.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Route {
     /// The ends it runs between, no matter which lane. A closed path has none,
     /// and an end that nothing can be attached to is INSIDE.
@@ -797,8 +810,10 @@ impl Route {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
 pub struct Solid {
     pub id: u32,
+    pub kind: Kind,
     pub fields: Fields,
     /// Where its first end is.
     pub at: DVec3,
@@ -839,9 +854,10 @@ pub struct Note {
     pub text: String,
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Solved {
-    pub pieces: Vec<Solid>,
+    /// Shared, so that a city can keep those that did not change.
+    pub pieces: Vec<Arc<Solid>>,
     pub joints: Vec<(End, End)>,
     pub open: Vec<End>,
     pub notes: Vec<Note>,
@@ -849,7 +865,7 @@ pub struct Solved {
 
 impl Solved {
     pub fn piece(&self, id: u32) -> Option<&Solid> {
-        self.pieces.iter().find(|p| p.id == id)
+        self.pieces.get(place(&self.pieces, id, |p| p.id)?).map(|p| &**p)
     }
     pub fn port(&self, e: End) -> Option<Port> {
         self.piece(e.0)?.ports.get(e.1).copied()
@@ -860,7 +876,7 @@ impl Solved {
     }
 }
 
-fn turn(v: DVec3, degrees: f64) -> DVec3 {
+pub fn turn(v: DVec3, degrees: f64) -> DVec3 {
     let (s, c) = degrees.to_radians().sin_cos();
     DVec3::new(v.x * c - v.y * s, v.x * s + v.y * c, v.z)
 }
@@ -1561,8 +1577,9 @@ impl Track {
             let place = |s: &Spot| Spot { p: at + turn(s.p, yaw), t: turn(s.t, yaw), u: turn(s.u, yaw), s: s.s };
             let routes = l.routes.iter().map(|r| Route { ends: r.ends, spots: r.spots.iter().map(place).collect() }).collect();
             let n = ports.len();
-            out.pieces.push(Solid {
+            out.pieces.push(Arc::new(Solid {
                 id: p.id,
+                kind: p.kind.clone(),
                 fields: fields[i].clone(),
                 at,
                 yaw,
@@ -1572,7 +1589,7 @@ impl Track {
                 begins: l.begins(),
                 tilts: vec![0.0; n],
                 routes,
-            });
+            }));
         }
         // Links run between ends that are known by now.
         for (i, p) in self.pieces.iter().enumerate() {
@@ -1586,7 +1603,7 @@ impl Track {
             let ends = p.on.and_then(|a| Some((end(a.to)?, end(to)?)));
             let Some((a, b)) = ends else {
                 out.notes.push(Note { piece: Some(p.id), text: "This closing piece has lost one of its ends.".into() });
-                let s = &mut out.pieces[i];
+                let s = Arc::make_mut(&mut out.pieces[i]);
                 s.ports.clear();
                 s.centers.clear();
                 continue;
@@ -1595,7 +1612,7 @@ impl Track {
             let leave = turn(a.dir(), -a.yaw);
             let come = turn(-b.dir(), -a.yaw);
             let back = |p: Port| Port { pos: p.pos, yaw: (p.yaw + 180.0).rem_euclid(360.0), pitch: -p.pitch };
-            let s = &mut out.pieces[i];
+            let s = Arc::make_mut(&mut out.pieces[i]);
             (s.at, s.yaw) = (a.pos, a.yaw);
             let l = Local { ports: vec![back(a), back(b)], routes: vec![] };
             (s.ports, s.centers) = (l.lanes(&s.fields, lanes), l.ports);
@@ -1713,6 +1730,7 @@ impl Track {
             tilt.entry(End(e.0, end)).or_insert_with(|| self.wish(p, end).unwrap_or(0.0));
         }
         for (p, s) in self.pieces.iter().zip(&mut out.pieces) {
+            let s = Arc::make_mut(s);
             for k in 0..s.ports.len() {
                 s.tilts[k] = tilt.get(&End(p.id, s.end(k))).copied().unwrap_or(0.0);
             }
@@ -1739,6 +1757,7 @@ impl Track {
             }
         }
         for s in &mut out.pieces {
+            let s = Arc::make_mut(s);
             // Leans by lifting the outer side, so that nothing goes below ground.
             let half = if s.fields.grounded() { s.fields.half() } else { 0.0 };
             for q in s.routes.iter_mut().flat_map(|r| &mut r.spots) {

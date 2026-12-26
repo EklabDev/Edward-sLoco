@@ -1,0 +1,187 @@
+//! Where cities and blueprints are kept.
+
+use crate::kit::Kit;
+use crate::lay::Lay;
+use crate::{Ask, Step, Town};
+use bevy::prelude::*;
+use std::path::PathBuf;
+use world::{Blueprint, City, Map};
+
+/// Written by itself, and the one from before that.
+pub const AUTO: &str = "Autosave";
+const BEFORE: &str = "Autosave before";
+/// Seconds between two of them.
+const EVERY: f32 = 5.0;
+
+pub fn plugin(app: &mut App) {
+    app.add_systems(Startup, start).add_systems(Update, ask.in_set(Step::Change)).add_systems(Last, auto.before(crate::leave));
+}
+
+/// The folder for everything the game keeps. A script gets one of its own, so
+/// that it never touches the cities of the player.
+#[derive(Resource, Clone)]
+pub struct Folder(pub PathBuf);
+
+impl Default for Folder {
+    fn default() -> Self {
+        let var = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
+        let home = || var("HOME").unwrap_or_else(std::env::temp_dir);
+        let base = if cfg!(target_os = "macos") {
+            home().join("Library/Application Support")
+        } else if cfg!(windows) {
+            var("APPDATA").unwrap_or_else(home)
+        } else {
+            var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share"))
+        };
+        Self(base.join("TrackGame"))
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Shelf {
+    Cities,
+    Blueprints,
+}
+
+impl Folder {
+    fn path(&self, shelf: Shelf, name: &str) -> PathBuf {
+        self.0.join(if shelf == Shelf::Cities { "cities" } else { "blueprints" }).join(format!("{name}.json"))
+    }
+
+    pub fn has(&self, shelf: Shelf, name: &str) -> bool {
+        self.path(shelf, name).exists()
+    }
+
+    /// Whole or not at all: a crash while writing leaves the old file.
+    fn write(&self, shelf: Shelf, name: &str, text: &str) -> Result<(), String> {
+        let path = self.path(shelf, name);
+        let part = path.with_extension("part");
+        let done = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&part, text)).and_then(|_| std::fs::rename(&part, &path));
+        done.map_err(|e| format!("\"{name}\" could not be saved: {e}"))
+    }
+
+    fn read(&self, shelf: Shelf, name: &str) -> Result<String, String> {
+        std::fs::read_to_string(self.path(shelf, name)).map_err(|e| format!("\"{name}\" could not be opened: {e}"))
+    }
+
+    /// The names on a shelf, the newest first.
+    pub fn list(&self, shelf: Shelf) -> Vec<String> {
+        let path = self.path(shelf, "x");
+        let Ok(dir) = std::fs::read_dir(path.parent().unwrap()) else { return vec![] };
+        let mut all: Vec<_> = dir
+            .flatten()
+            .filter(|f| f.path().extension().is_some_and(|e| e == "json"))
+            .filter_map(|f| Some((f.metadata().and_then(|m| m.modified()).ok()?, f.path().file_stem()?.to_str()?.to_string())))
+            .collect();
+        all.sort_by(|a, b| b.cmp(a));
+        all.into_iter().map(|f| f.1).collect()
+    }
+}
+
+/// A name that can be a file on every system.
+pub fn proper(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() {
+        return Err("It needs a name.".into());
+    }
+    if name.chars().count() > 40 || !name.chars().all(|c| c.is_alphanumeric() || " -_()'".contains(c)) {
+        return Err("A name can have up to 40 letters, numbers, spaces and dashes.".into());
+    }
+    // Windows keeps these for itself.
+    let low = name.to_lowercase();
+    if ["con", "prn", "aux", "nul"].contains(&low.as_str()) || low.len() == 4 && (low.starts_with("com") || low.starts_with("lpt")) && low.ends_with(|c: char| c.is_ascii_digit()) {
+        return Err("This name is not possible on every computer.".into());
+    }
+    if [AUTO, BEFORE].iter().any(|a| a.eq_ignore_ascii_case(name)) {
+        return Err("The game uses this name itself.".into());
+    }
+    Ok(name.into())
+}
+
+fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>) {
+    for name in folder.list(Shelf::Blueprints) {
+        match folder.read(Shelf::Blueprints, &name).and_then(|t| Blueprint::load(&t)) {
+            Ok(b) => kit.keep(&name, b, town.city.track()),
+            Err(e) => warn!("{name}: {e}"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder>, mut kit: ResMut<Kit>, mut lay: ResMut<Lay>, time: Res<Time<Real>>) {
+    for a in asked.read() {
+        let done: Result<String, String> = match a {
+            Ask::Save(name) => proper(name).and_then(|name| {
+                folder.write(Shelf::Cities, &name, &town.city.save())?;
+                town.name = name.clone();
+                town.saved = town.city.revision();
+                Ok(format!("Saved \"{name}\"."))
+            }),
+            Ask::Load(name) => folder.read(Shelf::Cities, name).and_then(|t| City::load(&t)).map(|city| {
+                open(&mut town, &mut lay, city);
+                // Its own name is not for the player's cities.
+                town.name = proper(name).unwrap_or_default();
+                format!("Opened \"{name}\".")
+            }),
+            Ask::New(size) => Map::new(*size).map(|m| {
+                open(&mut town, &mut lay, City::new(m));
+                "A new city.".into()
+            }),
+            Ask::Keep(name) => proper(name).and_then(|name| {
+                if lay.chosen.is_empty() {
+                    return Err("Choose some pieces first.".into());
+                }
+                let (part, _) = town.city.copy(&lay.chosen);
+                folder.write(Shelf::Blueprints, &name, &part.save())?;
+                kit.keep(&name, part, town.city.track());
+                Ok(format!("\"{name}\" is in your toolbox."))
+            }),
+            _ => continue,
+        };
+        match done {
+            Ok(t) => town.say(&time, t, false),
+            Err(e) => town.say(&time, e, true),
+        }
+    }
+}
+
+fn open(town: &mut Town, lay: &mut Lay, city: City) {
+    town.city.become_city(city);
+    town.name.clear();
+    town.saved = town.city.revision();
+    lay.begin_again();
+}
+
+/// Saves by itself a little after a change, and before the game ends.
+fn auto(mut last: Local<(u64, f32, bool)>, town: Res<Town>, folder: Res<Folder>, time: Res<Time<Real>>, exit: MessageReader<AppExit>) {
+    let (revision, since, moved) = &mut *last;
+    let now = town.city.revision();
+    if now == *revision || time.elapsed_secs() - *since < EVERY && exit.is_empty() {
+        return;
+    }
+    (*revision, *since) = (now, time.elapsed_secs());
+    // What is on the disk already needs no copy.
+    if now == town.saved {
+        return;
+    }
+    // What the last game left stays, one step back.
+    if !std::mem::replace(moved, true) && folder.has(Shelf::Cities, AUTO) {
+        _ = std::fs::rename(folder.path(Shelf::Cities, AUTO), folder.path(Shelf::Cities, BEFORE));
+    }
+    if let Err(e) = folder.write(Shelf::Cities, AUTO, &town.city.save()) {
+        warn!("{e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names_are_safe() {
+        assert_eq!(proper("  My town 2 ").unwrap(), "My town 2");
+        for bad in ["", "  ", "../x", "a/b", "a\\b", "a:b", "nul", "COM1", "autosave", ".hidden", &"x".repeat(41)] {
+            assert!(proper(bad).is_err(), "{bad}");
+        }
+    }
+}

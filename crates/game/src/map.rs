@@ -3,8 +3,8 @@
 use bevy::asset::RenderAssetUsages;
 use bevy::light::CascadeShadowConfigBuilder;
 use bevy::mesh::{Indices, PrimitiveTopology};
-use crate::Town;
 use bevy::prelude::*;
+use crate::{Step, Town};
 
 /// Sides of the small squares, to see the size of things up close.
 const SMALL: f32 = 10.0;
@@ -17,14 +17,21 @@ const EDGE_HIGH: f32 = 10.0;
 pub fn plugin(app: &mut App) {
     app.insert_resource(ClearColor(Color::srgb(0.66, 0.82, 0.93)))
         .insert_resource(GlobalAmbientLight { brightness: 350.0, ..default() })
-        .add_systems(Startup, setup);
+        .add_systems(Startup, sun)
+        .add_systems(Update, land.in_set(Step::Move));
 }
 
-fn setup(mut commands: Commands, town: Res<Town>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+/// Makes the land, and makes it again when another city has another size.
+fn land(mut commands: Commands, town: Res<Town>, mut now: Local<(f32, Vec<Entity>)>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let size = town.city.map().size();
+    if now.0 == size {
+        return;
+    }
+    now.1.drain(..).for_each(|e| commands.entity(e).despawn());
+    now.0 = size;
     let matte = |color: Color| StandardMaterial { base_color: color, perceptual_roughness: 0.95, reflectance: 0.2, ..default() };
 
-    commands.spawn((Name::new("Ground"), Mesh3d(meshes.add(ground(size))), MeshMaterial3d(materials.add(matte(Color::WHITE)))));
+    now.1.push(commands.spawn((Name::new("Ground"), Mesh3d(meshes.add(ground(size))), MeshMaterial3d(materials.add(matte(Color::WHITE))))).id());
 
     let wood = materials.add(matte(Color::srgb(0.55, 0.36, 0.2)));
     let beam = meshes.add(Cuboid::new(size + 2.0 * EDGE_WIDE, EDGE_HIGH, EDGE_WIDE));
@@ -33,9 +40,11 @@ fn setup(mut commands: Commands, town: Res<Town>, mut meshes: ResMut<Assets<Mesh
     // A little higher than the land.
     let y = 2.0 - EDGE_HIGH / 2.0;
     for (mesh, at) in [(&beam, Vec3::new(0.0, y, off)), (&beam, Vec3::new(0.0, y, -off)), (&short, Vec3::new(off, y, 0.0)), (&short, Vec3::new(-off, y, 0.0))] {
-        commands.spawn((Name::new("Edge"), Mesh3d(mesh.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(at)));
+        now.1.push(commands.spawn((Name::new("Edge"), Mesh3d(mesh.clone()), MeshMaterial3d(wood.clone()), Transform::from_translation(at))).id());
     }
+}
 
+fn sun(mut commands: Commands) {
     commands.spawn((
         Name::new("Sun"),
         DirectionalLight { illuminance: 9000.0, shadow_maps_enabled: true, ..default() },

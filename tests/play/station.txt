@@ -1,0 +1,102 @@
+# A station with its tracks is copied, placed three times, connected, saved
+# and opened again.
+wait 2
+scroll -4
+wait 1
+key Digit1
+over -56 -75
+wait 0.2
+click
+on Search
+click
+type station r
+wait 0.3
+on Station right
+click
+over 0 0
+key Enter
+key Digit1
+key Enter
+expect pieces 3
+key Escape
+# Choose one, and then everything connected to it.
+over -40 -75
+wait 0.2
+click
+expect chosen 1
+key KeyL
+expect chosen 3
+wait 0.3
+shot target/play/station-1-chosen.png
+cmd KeyC
+cmd KeyV
+over 0 -25
+wait 0.3
+shot target/play/station-2-paste.png
+click
+over 0 25
+wait 0.2
+click
+over 0 75
+wait 0.2
+click
+key Escape
+expect pieces 12
+expect open 8
+# Connect them, from arrow to arrow.
+key Digit7
+over 55.5 -75
+click
+over 55.5 -25
+wait 0.3
+shot target/play/station-3-join.png
+click
+over -56 -25
+click
+over -56 25
+wait 0.3
+click
+over 55.5 25
+click
+over 55.5 75
+wait 0.3
+click
+expect open 2
+key Escape
+wait 0.5
+shot target/play/station-4-connected.png
+key KeyT
+expect cars 3
+mark
+# Save it, begin an empty city, and open it again.
+on Cities
+click
+wait 0.3
+on Name
+click
+type Four stations
+wait 0.3
+shot target/play/station-5-save.png
+on Save
+click
+wait 0.3
+on Cities
+click
+wait 0.3
+on Small
+click
+wait 0.3
+expect pieces 0
+expect cars 0
+on Cities
+click
+wait 0.3
+on Open Four stations
+click
+wait 0.5
+expect same
+expect cars 3
+expect open 2
+wait 3
+expect moving
+shot target/play/station-6-opened.png

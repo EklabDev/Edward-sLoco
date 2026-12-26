@@ -8,6 +8,7 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use sim::{Car, Pose, Rails, Train};
 use track::{Vehicle, size};
+use world::{Command, Stock};
 
 pub const MOST: usize = 8;
 
@@ -21,6 +22,8 @@ pub struct Yard {
     rails: Rails,
     revision: u64,
     pub train: Option<Train>,
+    /// What the city says about it.
+    stock: Option<Stock>,
     /// Where its vehicles are now.
     pub poses: Vec<Pose>,
     shown: Vec<Entity>,
@@ -46,24 +49,24 @@ pub fn place(p: &Pose) -> Transform {
 fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, lay: Res<crate::lay::Lay>, time: Res<Time<Real>>) {
     for a in asked.read() {
         match *a {
-            Ask::Train(0) => yard.train = None,
+            Ask::Train(0) => _ = town.city.apply(Command::Train(None)),
             Ask::Train(n) => {
+                let speed = town.city.train().map_or(140.0, |t| t.speed);
+                let under = yard.train.as_ref().map(|t| t.piece());
+                // Where the player points, or where it is, or wherever there is room.
+                let ids = lay.chosen.iter().copied().chain(under).chain(town.city.solved().pieces.iter().map(|p| p.id));
                 catch_up(&mut yard, &town);
-                let v = town.city.track().vehicle;
-                let cars = vec![Car { long: v.length, base: v.base }; n.min(MOST)];
-                let old = yard.train.as_ref().map(|t| (t.cruise, t.running));
-                // Where the player points, or else wherever there is room.
-                let ids = lay.chosen.into_iter().chain(town.city.solved().pieces.iter().map(|p| p.id));
-                let made = ids.map(|id| Train::new(&yard.rails, id, cars.clone())).reduce(|a, b| if a.is_ok() { a } else { b });
+                let made = ids.map(|id| (id, yard.make(&town, id, n.min(MOST)))).reduce(|a, b| if a.1.is_ok() { a } else { b });
                 match made {
-                    Some(Ok(mut t)) => {
-                        if let Some((cruise, running)) = old {
-                            (t.cruise, t.running) = (cruise, running);
-                        }
-                        yard.train = Some(t);
-                    }
-                    Some(Err(e)) => town.say(&time, e, true),
+                    Some((piece, Ok(_))) => _ = town.city.apply(Command::Train(Some(Stock { piece, cars: n.min(MOST), speed }))),
+                    Some((_, Err(e))) => town.say(&time, e, true),
                     None => town.say(&time, "Lay some track first.", true),
+                }
+            }
+            Ask::Speed(v) => {
+                if let Some(t) = town.city.train() {
+                    // One slider, one step to undo.
+                    _ = town.city.apply_in(Command::Train(Some(Stock { speed: v, ..t })), Some(u64::MAX));
                 }
             }
             Ask::Go => {
@@ -76,22 +79,67 @@ fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<T
     }
 }
 
-/// Learns about changes of the track.
+impl Yard {
+    fn make(&self, town: &Town, piece: u32, cars: usize) -> Result<Train, String> {
+        let v = town.city.track().vehicle;
+        Train::new(&self.rails, piece, vec![Car { long: v.length, base: v.base }; cars])
+    }
+
+    /// The next junction ahead of the train.
+    pub fn junction(&self) -> Option<u32> {
+        self.train.as_ref()?.junction(&self.rails)
+    }
+
+    /// How a junction is set, as lines from each end that has a choice.
+    pub fn choices(&self, piece: u32) -> Vec<Vec<DVec3>> {
+        self.rails.choices(piece)
+    }
+}
+
+/// Learns about changes of the track. False if the train has to move.
 fn catch_up(yard: &mut Yard, town: &Town) -> bool {
     if yard.revision == town.city.revision() {
         return true;
     }
     yard.revision = town.city.revision();
-    yard.rails = Rails::new(town.city.solved());
+    yard.rails = Rails::new(town.city.solved(), town.city.switches());
     let Yard { rails, train, .. } = yard;
     train.as_mut().is_none_or(|t| t.stay(rails).is_ok())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, paint: Res<Paint>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>) {
-    if !catch_up(&mut yard, &town) {
-        yard.train = None;
-        town.say(&real, "The track under the train is gone, so the train was put away.", false);
+    let news = yard.revision != town.city.revision();
+    let stays = catch_up(&mut yard, &town);
+    let want = town.city.train();
+    if news {
+        // The train of the city, as far as it is not on the track yet.
+        let stock = yard.stock;
+        let same = |s: &Stock| stock.is_some_and(|o| (o.piece, o.cars) == (s.piece, s.cars));
+        let keep = stays && yard.train.is_some() && want.as_ref().is_some_and(same);
+        if !keep {
+            let had = yard.train.take();
+            let near = yard.poses.first().map(|p| p.at).filter(|_| want.as_ref().is_some_and(same));
+            if let Some(s) = want {
+                let solved = town.city.solved();
+                let mut ids: Vec<(f64, u32)> = solved.pieces.iter().map(|p| (near.map_or(0.0, |n| n.distance(p.at)), p.id)).collect();
+                ids.sort_by(|a, b| a.0.total_cmp(&b.0));
+                let first = near.is_none().then_some(s.piece);
+                yard.train = first.into_iter().chain(ids.into_iter().map(|i| i.1)).find_map(|id| yard.make(&town, id, s.cars).ok());
+                if let (Some(t), Some(h)) = (&mut yard.train, &had) {
+                    t.running = h.running;
+                }
+                match &yard.train {
+                    None if had.is_some() => town.say(&real, "The track under the train is gone. It comes back when there is room.", false),
+                    Some(_) if near.is_some() => town.say(&real, "The track under the train is gone, so the train moved.", false),
+                    _ => {}
+                }
+            }
+        }
+        yard.stock = want;
+        if let (Some(t), Some(s)) = (&mut yard.train, want) {
+            t.cruise = s.speed;
+        }
     }
     let Yard { rails, train, poses, shown, .. } = &mut *yard;
     poses.clear();

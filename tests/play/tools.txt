@@ -1,0 +1,90 @@
+# Out of the toolbox, undo, moving, turning, junctions and blueprints.
+wait 2
+# A piece is dragged from the toolbox into the world.
+on Junction left
+press
+over -20 0
+wait 0.3
+shot target/play/tools-1-carried.png
+release
+expect pieces 1
+key Escape
+# Let go over the panel, it is not laid.
+on Straight
+press
+over 20 40
+on Straight
+release
+expect pieces 1
+key Escape
+# The junction is set, and set back by undo.
+over -14 0
+wait 0.2
+click
+expect chosen 1
+key KeyX
+expect way 1
+wait 0.3
+shot target/play/tools-2-switched.png
+cmd KeyZ
+expect way 0
+# Moved with the mouse, turned, and all of it undone.
+mark
+over -14 0
+press
+over 0 15
+over 16 40
+wait 0.3
+shot target/play/tools-3-moving.png
+release
+over 16 40
+wait 0.2
+key KeyR
+wait 0.3
+shot target/play/tools-4-moved.png
+cmd KeyZ
+cmd KeyZ
+expect same
+# As a blueprint, it is in the toolbox.
+expect chosen 1
+on Blueprint
+click
+type My junction
+wait 0.3
+on Keep
+click
+wait 0.3
+on Search
+click
+type my j
+wait 0.3
+shot target/play/tools-5-blueprint.png
+on My junction
+click
+over 40 50
+wait 0.3
+click
+over 60 -30
+wait 0.3
+click
+expect pieces 3
+key Escape
+# A frame around all three.
+down ShiftLeft
+over -60 -60
+press
+over 0 0
+over 90 80
+wait 0.3
+shot target/play/tools-6-frame.png
+release
+up ShiftLeft
+expect chosen 3
+cmd KeyX
+expect pieces 0
+cmd KeyZ
+expect pieces 3
+down ShiftLeft
+cmd KeyZ
+up ShiftLeft
+expect pieces 0
