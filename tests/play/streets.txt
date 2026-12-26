@@ -1,0 +1,108 @@
+# Wide roads, a T-junction, a bridge, a road drawn by hand over a hill, more
+# cars, and all of it saved and opened again.
+wait 2
+on Land
+click
+over 0 -55
+press
+wait 1.5
+release
+on Select
+click
+on T-junction
+click
+wait 0.2
+on Lanes each way Two
+click
+wait 0.2
+over -30 30
+key Enter
+expect pieces 1
+on Road
+click
+key Enter
+on Lanes each way One
+click
+on Road
+click
+key Enter
+expect pieces 3
+on Road bridge
+click
+key Enter
+expect pieces 4
+expect open 3
+# A road under the bridge.
+key KeyN
+on Road
+click
+key KeyR
+key KeyR
+key KeyR
+key KeyR
+key KeyR
+key KeyR
+on Length 4
+click
+over 82 55
+key Enter
+expect pieces 5
+key Escape
+# By hand, over the hill.
+on Draw
+click
+wait 0.2
+on Draw a road
+click
+over -70 -30
+press
+over -50 -45
+over -25 -52
+over 0 -55
+over 25 -52
+over 50 -42
+release
+wait 0.3
+expect pieces 6
+key Escape
+wait 5
+expect going 5
+shot target/play/streets-1.png
+on Cars
+click
+wait 3
+shot target/play/streets-2-more.png
+over -30 30
+scroll 7
+wait 2
+shot target/play/streets-3-junction.png
+# Rails do not go on from roads.
+key Digit1
+key Escape
+on Cities
+click
+wait 0.3
+on Name
+click
+type roads
+on Save
+click
+mark
+wait 0.5
+on Cities
+click
+wait 0.3
+on Small
+click
+wait 1
+expect pieces 0
+expect autos 0
+on Cities
+click
+wait 0.3
+on Open roads
+click
+wait 3
+expect pieces 6
+expect same
+expect going 5

@@ -41,6 +41,10 @@ pub fn track(skin: &Skin, fields: Option<&Fields>) -> Mesh {
             Part::Platform => Color::srgb(0.78, 0.74, 0.7),
             Part::Trim => Color::srgb(0.95, 0.93, 0.86),
             Part::Roof => Color::srgb(0.2, 0.5, 0.42),
+            Part::Stone => Color::srgb(0.66, 0.62, 0.56),
+            Part::Lining => Color::srgb(0.5, 0.48, 0.45),
+            Part::Girder => Color::srgb(0.36, 0.46, 0.44),
+            Part::Deck => Color::srgb(0.5, 0.36, 0.24),
             Part::Stop => Color::srgb(0.85, 0.2, 0.15),
         })
     };

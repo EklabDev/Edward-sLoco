@@ -10,6 +10,7 @@
 //! `rails.rs`, at commit 9b4a4b4. What only printing needs was left out. The two
 //! go their own ways from there.
 
+pub mod cross;
 pub mod size;
 pub mod skin;
 pub mod ways;
@@ -46,6 +47,16 @@ pub enum Section {
     Marble,
 }
 
+/// How wide a lane for cars is.
+pub const LANE: f64 = 36.0;
+/// How wide a pavement usually is.
+pub const PAVEMENT: f64 = 18.0;
+
+/// Whether fields of a piece make it a road.
+pub fn is_road(own: &Own) -> bool {
+    own.get("cars").and_then(Value::as_u64).is_some_and(|n| n > 0)
+}
+
 /// Everything that can be set for the whole track, or for one piece.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -71,8 +82,11 @@ pub struct Fields {
     pub ties: f64,
     pub tie_width: f64,
     pub ballast: bool,
-    /// Of the bed, the rails and the sleepers.
+    /// Of the bed, the rails and the sleepers. For roads, of the road, the
+    /// pavement and the lines.
     pub colors: [u8; 3],
+    /// Lanes for cars in each direction. None for rails.
+    pub cars: u32,
 }
 
 impl Default for Fields {
@@ -87,11 +101,28 @@ impl Fields {
         if own.is_empty() {
             return self.clone();
         }
-        let Ok(Value::Object(mut all)) = serde_json::to_value(self) else { return self.clone() };
+        // Roads begin with everything that roads have.
+        let base = if is_road(own) { Self::road(own["cars"].as_u64().unwrap_or(1).min(9) as u32) } else { self.clone() };
+        let Ok(Value::Object(mut all)) = serde_json::to_value(base) else { return self.clone() };
         for (k, v) in own.iter().filter(|(k, _)| *k != "tilt") {
             all.insert(k.clone(), v.clone());
         }
         serde_json::from_value(Value::Object(all)).unwrap_or_else(|_| self.clone())
+    }
+
+    /// A road for cars, with a pavement on both sides.
+    pub fn road(cars: u32) -> Self {
+        Self { cars, width: Self::road_width(cars, PAVEMENT), height: 4.0, rail: 1.4, radius: 180.0, angle: 90.0, colors: [14, 4, 3], ..System::Road.fields() }
+    }
+    pub fn road_width(cars: u32, pavement: f64) -> f64 {
+        2.0 * (cars as f64 * LANE + pavement)
+    }
+    pub fn is_road(&self) -> bool {
+        self.cars > 0
+    }
+    /// From the middle of a road to its kerb.
+    pub fn kerb(&self) -> f64 {
+        self.cars as f64 * LANE
     }
 
     /// Half of the whole width, over all lanes.
@@ -114,6 +145,13 @@ impl Fields {
         let range = |name: &str, v: f64, low: f64, high: f64| {
             if v.is_finite() && v >= low && v <= high { Ok(()) } else { Err(format!("{name} must be between {low} and {high}.")) }
         };
+        if self.is_road() {
+            range("The number of lanes each way", self.cars as f64, 1.0, 2.0)?;
+            range("The width", self.width, Self::road_width(self.cars, 0.0) + 3.0, Self::road_width(self.cars, 60.0))?;
+            if self.lanes != 1 || self.section != Section::Road {
+                return Err("A road cannot be rails too.".into());
+            }
+        }
         range("The gauge", self.gauge, 3.0, 200.0)?;
         range("The width", self.width, 4.0, 250.0)?;
         range("The thickness of the bed", self.height, 1.6, 60.0)?;
@@ -203,6 +241,7 @@ impl System {
             tie_width: 3.0,
             ballast: false,
             colors: [3, 0, 3],
+            cars: 0,
         };
         let coaster = Fields {
             section: Section::Tube,
@@ -333,6 +372,8 @@ pub enum Kind {
     /// A disc that turns the track to one of several ends.
     Turntable { length: Len, ways: Vec<f64>, facing: usize },
     Crossing { length: Len, angle: f64 },
+    /// Where three or four roads meet, with ways from each to all others.
+    Meet { length: Len, arms: u32 },
     /// Goes up, across and down again.
     Bridge { length: Len, height: f64 },
     Station { length: Len, sides: Sides, platform: f64 },
@@ -601,6 +642,9 @@ impl Track {
             if (3.0..=5000.0).contains(&mm) { Ok(()) } else { Err("The length must be between 3 and 5000 mm.".to_string()) }
         };
         let tight = |r: f64| if r > f.half() + 1.0 { Ok(()) } else { Err(format!("The radius must be more than {:.0} mm, or the inside of the curve folds up.", f.half() + 1.0)) };
+        if f.is_road() != matches!(p.kind, Kind::Meet { .. }) && !(f.is_road() && matches!(p.kind, Kind::Straight { .. } | Kind::Curve { .. } | Kind::Ride { .. } | Kind::Helix { .. } | Kind::Bridge { .. } | Kind::Path { .. } | Kind::Link { .. } | Kind::Form { form: Form::Shift, .. })) && (f.is_road() || matches!(p.kind, Kind::Meet { .. })) {
+            return Err(if f.is_road() { "There is no road piece like this." } else { "Only roads meet like this." }.into());
+        }
         let rises = |v: f64| if v.abs() <= 2000.0 { Ok(()) } else { Err("The height change is too large.".to_string()) };
         match &p.kind {
             Kind::Straight { length, rise } => long(*length).and(rises(*rise)),
@@ -661,6 +705,16 @@ impl Track {
                 }
                 long(*length)
             }
+            Kind::Meet { length, arms } => {
+                if !(3..=4).contains(arms) {
+                    return Err("Three or four roads can meet.".into());
+                }
+                let least = f.half() * 2.8;
+                if length.mm(self.unit) < least {
+                    return Err(format!("This junction must be at least {:.1} m long for roads as wide as these.", least * 0.087));
+                }
+                long(*length)
+            }
             Kind::Bridge { length, height } => long(*length).and(rises(*height)),
             Kind::Station { length, platform, .. } => {
                 if !(5.0..=300.0).contains(platform) {
@@ -702,6 +756,11 @@ impl Track {
         let turn = |left: bool| if left { "left" } else { "right" };
         let up = |rise: f64| if rise == 0.0 { String::new() } else { format!(", {} {} mm", if rise > 0.0 { "up" } else { "down" }, tidy(rise.abs())) };
         match &p.kind {
+            Kind::Meet { arms, .. } => if *arms == 3 { "T-junction".into() } else { "Crossroads".into() },
+            Kind::Straight { length, rise } if f.is_road() => format!("Road {}{}", length.name(), up(*rise)),
+            Kind::Curve { left, rise } if f.is_road() => format!("Road {} {}°, radius {}{}", turn(*left), tidy(f.angle), tidy(f.radius), up(*rise)),
+            Kind::Path { .. } if f.is_road() => "Free road".into(),
+            Kind::Bridge { length, .. } if f.is_road() => format!("Road bridge {}", length.name()),
             Kind::Straight { length, rise } if *rise != 0.0 => format!("Slope {}{}", length.name(), up(*rise)),
             Kind::Straight { length, .. } => format!("Straight {}", length.name()),
             Kind::Curve { left, rise } => format!("Curve {} {}°, radius {}{}", turn(*left), tidy(f.angle), tidy(f.radius), up(*rise)),
@@ -866,6 +925,9 @@ pub struct Solved {
 impl Solved {
     pub fn piece(&self, id: u32) -> Option<&Solid> {
         self.pieces.get(place(&self.pieces, id, |p| p.id)?).map(|p| &**p)
+    }
+    pub fn is_road(&self, id: u32) -> bool {
+        self.piece(id).is_some_and(|p| p.fields.is_road())
     }
     pub fn port(&self, e: End) -> Option<Port> {
         self.piece(e.0)?.ports.get(e.1).copied()
@@ -1272,6 +1334,21 @@ impl Track {
                 let ports = vec![back, a.ports[1], Port { pos: spots[0].p, yaw: 180.0 + angle, pitch: 0.0 }, Port { pos: spots[spots.len() - 1].p, yaw: *angle, pitch: 0.0 }];
                 Local { ports, routes: vec![a.routes[0].clone(), Route { ends: Some([2, 3]), spots }] }
             }
+            Kind::Meet { length, arms } => {
+                let h = length.mm(self.unit) / 2.0;
+                let mid = DVec3::X * h;
+                let out = [180.0, 0.0, -90.0, 90.0];
+                let ports: Vec<Port> = out[..(*arms as usize).clamp(3, 4)].iter().map(|yaw| Port { pos: mid + turn(DVec3::X * h, *yaw), yaw: *yaw, pitch: 0.0 }).map(|p| if p.yaw == 180.0 { back } else { p }).collect();
+                let mut routes = vec![];
+                for (i, j) in (0..ports.len()).flat_map(|i| (i + 1..ports.len()).map(move |j| (i, j))) {
+                    let (a, b) = (ports[i], ports[j]);
+                    let go = between(a.yaw + 180.0, b.yaw);
+                    let one = if go.abs() < 1.0 { straight(h * 2.0, &|_| 0.0, 16) } else { arc(h, 90.0, go > 0.0, &|_| 0.0, 60) };
+                    let place = |s: &Spot| Spot { p: a.pos + turn(s.p, a.yaw + 180.0), t: turn(s.t, a.yaw + 180.0), ..*s };
+                    routes.push(Route { ends: Some([i, j]), spots: one.iter().map(place).collect() });
+                }
+                Local { ports, routes }
+            }
             Kind::Loop { radius, shift } => {
                 // Wider at the bottom than at the top, like real ones.
                 const N: usize = 240;
@@ -1645,9 +1722,10 @@ impl Track {
                 out.joints.push((to, mine));
             }
         }
-        // An end can only hold one other.
+        // An end can only hold one other. Roads do not go on in rails.
+        let road: HashMap<u32, bool> = out.pieces.iter().map(|p| (p.id, p.fields.is_road())).collect();
         out.joints.retain(|(a, b)| {
-            let free = !taken.contains(a) && !taken.contains(b);
+            let free = road[&a.0] == road[&b.0] && !taken.contains(a) && !taken.contains(b);
             if free {
                 taken.extend([*a, *b]);
             }
@@ -1662,7 +1740,7 @@ impl Track {
             let a = out.port(open[k]).unwrap();
             let fits = (k + 1..open.len()).find(|&j| {
                 // Never two ends of one piece, such as those of a loop.
-                open[j].0 != open[k].0 && a.meets(&out.port(open[j]).unwrap())
+                open[j].0 != open[k].0 && road[&open[j].0] == road[&open[k].0] && a.meets(&out.port(open[j]).unwrap())
             });
             match fits {
                 Some(j) => {
@@ -1783,20 +1861,21 @@ pub struct Way {
 
 impl Track {
     /// Looks for a few ordinary pieces that fill the gap between two ends.
-    pub fn close_with(&self, from: Port, to: Port) -> Option<Way> {
+    pub fn close_with(&self, own: &Own, from: Port, to: Port) -> Option<Way> {
+        let f = self.fields.with(own);
         let mut set: Vec<(Kind, Map<String, Value>, Port)> = Vec::new();
         for u in [0.125, 0.25, 0.5, 1.0, 2.0] {
             set.push((Kind::Straight { length: Len::Units(u), rise: 0.0 }, Map::new(), Port { pos: DVec3::X * u * self.unit, ..Default::default() }));
         }
-        let mut angles = vec![self.fields.angle];
-        if self.fields.angle >= 30.0 {
-            angles.push(self.fields.angle / 2.0);
+        let mut angles = vec![f.angle];
+        if f.angle >= 30.0 {
+            angles.push(f.angle / 2.0);
         }
         for a in angles {
             for left in [true, false] {
-                let (r, side) = (self.fields.radius, if left { 1.0 } else { -1.0 });
+                let (r, side) = (f.radius, if left { 1.0 } else { -1.0 });
                 let k = a.to_radians();
-                let own = if a == self.fields.angle { Map::new() } else { Map::from_iter([("angle".to_string(), a.into())]) };
+                let own = if a == f.angle { Map::new() } else { Map::from_iter([("angle".to_string(), a.into())]) };
                 set.push((Kind::Curve { left, rise: 0.0 }, own, Port { pos: DVec3::new(r * k.sin(), side * r * (1.0 - k.cos()), 0.0), yaw: side * a, pitch: 0.0 }));
             }
         }
@@ -1838,7 +1917,7 @@ impl Track {
         let mut best: Option<(f64, End, End)> = None;
         for (i, a) in solved.open.iter().enumerate() {
             // Never the ends of one piece, such as both ways out of a junction.
-            for b in solved.open[i + 1..].iter().filter(|b| b.0 != a.0) {
+            for b in solved.open[i + 1..].iter().filter(|b| b.0 != a.0 && solved.is_road(b.0) == solved.is_road(a.0)) {
                 let (p, q) = (solved.port(*a)?, solved.port(*b)?);
                 let d = p.pos.distance(q.pos) + between(p.yaw + 180.0, q.yaw).abs() + (p.pitch + q.pitch).abs();
                 if best.is_none_or(|b| d < b.0) {
@@ -1910,6 +1989,8 @@ pub struct Post {
     pub spot: Spot,
     /// How far its legs are to the side. Zero for a single column.
     pub apart: f64,
+    /// How high the ground is that it stands on.
+    pub ground: f64,
 }
 
 impl Track {
@@ -1955,12 +2036,9 @@ impl Track {
                 } else {
                     self.fits(f, side, up, &mut |t| say(i, t));
                 }
-                if low < -0.5 {
-                    say(i, format!("It goes {:.0} mm below the ground.", -low));
-                }
             }
         }
-        for (i, s) in solved.pieces.iter().enumerate().filter(|p| p.1.routes.len() > 1) {
+        for (i, s) in solved.pieces.iter().enumerate().filter(|p| p.1.routes.len() > 1 && !p.1.fields.is_road()) {
             let close = |a: &Port, b: &Port| a.pos.distance(b.pos) < s.fields.half() * 2.0 - 0.5;
             if (0..s.centers.len()).any(|a| (0..a).any(|b| close(&s.centers[a], &s.centers[b]))) {
                 say(i, "Its ends are too close together for the next pieces. Make it longer, or its angle larger.".into());
@@ -1978,6 +2056,9 @@ impl Track {
         let widest = all.iter().map(|m| m.half).fold(10.0, f64::max) * 2.0 + v.width;
         let squares = Squares::new(&all, widest.max(20.0));
         let joined: HashSet<(u32, u32)> = solved.joints.iter().flat_map(|(a, b)| [(a.0, b.0), (b.0, a.0)]).collect();
+        // Level crossings are where they should be.
+        let (levels, bad) = cross::levels(solved);
+        let crossed: HashSet<(u32, u32)> = levels.iter().flat_map(|l| l.rails.iter().flat_map(|r| [(l.road.id, r.0), (r.0, l.road.id)])).collect();
         let mut seen: HashSet<(usize, usize)> = HashSet::new();
         for (i, a) in all.iter().enumerate() {
             for j in squares.near(a.at.truncate()).filter(|j| *j > i) {
@@ -1998,6 +2079,8 @@ impl Track {
                     if a.route != b.route || back || along < reach * 2.5 + tall * 2.0 {
                         continue;
                     }
+                } else if crossed.contains(&(p.id, q.id)) {
+                    continue;
                 } else if joined.contains(&(p.id, q.id)) && a.at.distance(b.at) < reach * 1.6 + 16.0 {
                     // Neighbours are close where they meet.
                     continue;
@@ -2007,7 +2090,7 @@ impl Track {
                 let touch = if level { flat < reach * 0.95 && gap < tall } else { a.at.distance(b.at) < reach.min(tall * 2.0) * 0.8 };
                 let names = |k: usize| self.piece(solved.pieces[k].id).map_or(String::new(), |p| format!("{} ({})", self.name(p), p.id));
                 if touch {
-                    say(a.piece, if a.piece == b.piece { "It runs into itself.".into() } else { format!("It runs into {}.", names(b.piece)) });
+                    say(a.piece, if a.piece == b.piece { "It runs into itself.".into() } else { format!("It runs into {}.{}", names(b.piece), if p.fields.is_road() && q.fields.is_road() { " Roads that cross need a junction." } else { "" }) });
                 } else if level && gap >= tall && gap < tall + v.height + 1.0 && flat < (reach + v.width) / 2.0 {
                     let room = gap - tall;
                     say(a.piece, format!("Only {room:.0} mm are free where {}. The car is {} mm high.", if a.piece == b.piece { "it crosses over itself".to_string() } else { format!("it crosses {}", names(b.piece)) }, tidy(v.height)));
@@ -2039,13 +2122,14 @@ impl Track {
                 say(i, format!("Its platform is in the way of {name} ({id}). Put a piece between them, or the platform on the other side."));
             }
         }
+        out.extend(bad);
         out
     }
 
     /// Whether the car gets around bends of these radii.
     fn fits(&self, f: &Fields, side: f64, up: f64, say: &mut dyn FnMut(String)) {
         let v = &self.vehicle;
-        if f.section == Section::Marble {
+        if f.section == Section::Marble || f.is_road() {
             return;
         }
         // The middle of a stiff car cuts the corner by this much.
@@ -2069,6 +2153,11 @@ impl Track {
 
     /// Where supports go: evenly along the track, and clear of what is below.
     pub fn posts(&self, solved: &Solved) -> (Vec<Post>, Vec<Note>) {
+        self.posts_on(solved, |_| 0.0)
+    }
+
+    /// The same on land that is not flat: how high it is under a place.
+    pub fn posts_on(&self, solved: &Solved, ground: impl Fn(DVec3) -> f64) -> (Vec<Post>, Vec<Note>) {
         let (mut out, mut notes): (Vec<Post>, Vec<Note>) = (vec![], vec![]);
         if !self.supports.on {
             return (out, notes);
@@ -2097,7 +2186,7 @@ impl Track {
                     beside(m, q, route) || m.at.z > top - 1.0 || m.at.truncate().distance(at) > m.half.max(self.vehicle.width / 2.0) + wide + 1.5
                 })
             };
-            let holds = |s: &Spot| s.u.z > 0.55 && s.p.z > low;
+            let holds = |s: &Spot| s.u.z > 0.55 && s.p.z - ground(s.p) > low;
             let mut count = 0;
             for (route, r_) in p.routes.iter().enumerate() {
                 let l = r_.length();
@@ -2133,7 +2222,7 @@ impl Track {
                         spots.iter().find_map(|s| {
                             let side = s.left().truncate().normalize_or(DVec2::Y);
                             let at = s.p.truncate();
-                            sides.iter().find(|a| [1.0, -1.0].iter().all(|k| free(at + side * *k * **a, s, route, s.p.z - 4.0, r + 2.0))).filter(|_| s.p.z > 14.0).filter(|a| {
+                            sides.iter().find(|a| [1.0, -1.0].iter().all(|k| free(at + side * *k * **a, s, route, s.p.z - 4.0, r + 2.0))).filter(|_| s.p.z - ground(s.p) > 14.0).filter(|a| {
                                 // The beam between the legs has to pass over the car below.
                                 let beam = s.p.z - 9.0 - s.left().z.abs() * half;
                                 squares.near(at).all(|j| {
@@ -2146,8 +2235,14 @@ impl Track {
                             }).map(|a| (*s, *a))
                         })
                     };
-                    match single.map(|s| (*s, 0.0)).or_else(two) {
-                        Some((spot, apart)) => out.push(Post { piece: p.id, index, spot, apart }),
+                    // A road is too wide for one column.
+                    let legs = |s: &Spot| {
+                        let side = s.left().truncate().normalize_or(DVec2::Y) * half * 0.6;
+                        let room = p.fields.is_road() && [side, -side].iter().all(|x| free(s.p.truncate() + *x, s, route, s.p.z, r + 2.0));
+                        if room { half * 0.6 } else { 0.0 }
+                    };
+                    match single.map(|s| (*s, legs(s))).or_else(two) {
+                        Some((spot, apart)) => out.push(Post { piece: p.id, index, spot, apart, ground: ground(spot.p) }),
                         None => notes.push(Note { piece: Some(p.id), text: "There is no room for one of its supports, because of the track below.".into() }),
                     }
                 }

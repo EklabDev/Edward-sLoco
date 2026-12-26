@@ -88,3 +88,17 @@ down ShiftLeft
 cmd KeyZ
 up ShiftLeft
 expect pieces 0
+# With a train on the track, undo still gets to everything before it.
+key Digit1
+over -20 0
+click
+key Enter
+key Enter
+key Escape
+key KeyT
+expect cars 3
+wait 1
+cmd KeyZ
+expect cars 0
+cmd KeyZ
+expect pieces 2

@@ -1,8 +1,11 @@
-# How long frames take in a city with 2000 pieces.
+# How long frames take in a city with 2000 pieces, hills, rivers and 200 cars.
+# Make it first: cargo run --release -p world --example speed -- target/large.json
 wait 2
-open tests/cities/large.json
+open target/large.json
 wait 3
-expect pieces 2016
+expect pieces 2256
+wait 3
+expect autos 200
 clock
 wait 5
 clock Near the middle
@@ -27,7 +30,18 @@ clock Changing it
 key Escape
 cmd KeyA
 wait 1
-expect chosen 2016
+expect chosen 2256
 clock
 wait 3
 clock Everything chosen
+key Escape
+key Digit8
+over 0 0
+press
+clock
+over 40 20
+wait 1
+over 80 40
+wait 1
+clock Shaping the land
+release

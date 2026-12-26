@@ -1,6 +1,6 @@
 # TrackGame plan
 
-Decisions made 2026-12-25 (section 9). Stages 0 and 1 are built and run on macOS. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
+Decisions made 2026-12-25 (section 9). Stages 0 to 4 are built and run on macOS. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
 
 ## 1. The game
 
@@ -148,7 +148,7 @@ Each stage ends with something playable.
 
 Decide after stage 1 whether laying track and riding it is fun. It is the heart of the game and the cheapest point to change direction.
 
-**Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One saved test city, `tests/cities/large.json`, is measured at every stage with `tests/speed.txt`. Stage 2: 60 fps with 2,016 track pieces, on the Mac used for development; not yet measured on a gaming PC.
+**Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One test city, made the same way every time by `crates/world/examples/speed.rs`, is measured at every stage with `tests/speed.txt`. Stages 2 and 3: 60 fps with 2,016 track pieces, from stage 3 on with hills, rivers and while shaping the land, on the Mac used for development; not yet measured on a gaming PC. Stage 4: 200 cars take about 1 ms of each frame (10.2 ms with them, 9.3 ms without, 2,256 pieces), measured on the Mac while another program used most of it. In a test without graphics, 100 cars drive for 30 minutes in a town without one that gets stuck.
 
 ## 7. Publishing on Steam
 

@@ -4,12 +4,11 @@ use bevy::prelude::*;
 use bevy::math::DVec3;
 use std::sync::Arc;
 use track::ways::Form;
-use track::{Fork, Kind, Len, Own, Piece, Sides, Solved, Track};
+use track::{Fields, Fork, Kind, Len, Own, Piece, Sides, Solved, Track};
 use world::{Blueprint, Clip};
 
-
 /// The first three are what track is made of if nothing else is chosen.
-pub const PALETTE: [(&str, [f32; 3]); 14] = [
+pub const PALETTE: [(&str, [f32; 3]); 15] = [
     ("Gravel", [0.68, 0.63, 0.56]),
     ("Steel", [0.42, 0.44, 0.48]),
     ("Wood", [0.42, 0.28, 0.18]),
@@ -24,6 +23,7 @@ pub const PALETTE: [(&str, [f32; 3]); 14] = [
     ("Blue", [0.16, 0.42, 0.78]),
     ("Purple", [0.5, 0.28, 0.66]),
     ("Pink", [0.94, 0.52, 0.66]),
+    ("Asphalt", [0.27, 0.28, 0.31]),
 ];
 
 pub fn color(i: u8) -> Color {
@@ -34,15 +34,17 @@ pub fn color(i: u8) -> Color {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Track,
+    Roads,
     Junctions,
     Special,
 }
 
 impl Group {
-    pub const ALL: [Self; 3] = [Self::Track, Self::Junctions, Self::Special];
+    pub const ALL: [Self; 4] = [Self::Track, Self::Roads, Self::Junctions, Self::Special];
     pub fn name(self) -> &'static str {
         match self {
             Self::Track => "Track",
+            Self::Roads => "Roads",
             Self::Junctions => "Junctions",
             Self::Special => "Stations and more",
         }
@@ -56,6 +58,8 @@ pub struct Item {
     pub name: String,
     pub group: Group,
     pub kind: Kind,
+    /// What makes it a road, if it is one.
+    pub own: Own,
     pub lines: Lines,
 }
 
@@ -107,11 +111,24 @@ impl Kit {
                 items.push((name, if form == Form::Shift { Group::Track } else { Group::Junctions }, kind));
             }
         }
+        let road = |arms| Kind::Meet { length: Len::Units(1.0), arms };
+        items.extend([
+            ("Road", straight(2.0, 0.0)),
+            ("Road left", curve(true)),
+            ("Road right", curve(false)),
+            ("T-junction", road(3)),
+            ("Crossroads", road(4)),
+            ("Road up", straight(2.0, 30.0)),
+            ("Road down", straight(2.0, -30.0)),
+            ("Road bridge", Kind::Bridge { length: Len::Units(8.0), height: 70.0 }),
+            ("Road S-curve", Kind::Form { form: Form::Shift, left: true, length: Len::Units(3.0), gap: 160.0, count: 3, stops: false }),
+        ].map(|(name, kind)| (name, Group::Roads, kind)));
         let one = |(name, group, kind): (&str, Group, Kind)| {
             let mut t = track.clone_empty();
+            let own = if group == Group::Roads { road_own() } else { Own::new() };
             let high = matches!(kind, Kind::Straight { .. } | Kind::Bridge { .. });
-            t.pieces.push(Piece { id: 1, kind: kind.clone(), on: None, at: DVec3::ZERO, yaw: 0.0, own: Own::new() });
-            Item { name: name.into(), group, kind, lines: lines(&t.solve(), high) }
+            t.pieces.push(Piece { id: 1, kind: kind.clone(), on: None, at: DVec3::ZERO, yaw: 0.0, own: own.clone() });
+            Item { name: name.into(), group, kind, own, lines: lines(&t.solve(), high) }
         };
         Self { items: items.into_iter().map(one).collect(), prints: vec![] }
     }
@@ -127,6 +144,21 @@ impl Kit {
         self.prints.retain(|p| p.name != name);
         self.prints.push(print);
         self.prints.sort_by_key(|p| p.name.to_lowercase());
+    }
+}
+
+/// The fields of a usual road.
+pub fn road_own() -> Own {
+    Own::from_iter([("cars".to_string(), 1.into())])
+}
+
+/// Makes a road junction as large as its roads need.
+pub fn grow(kind: &mut Kind, own: &Own, base: &Fields, unit: f64) {
+    if let Kind::Meet { length, .. } = kind {
+        let need = base.with(own).half() * 2.8;
+        if length.mm(unit) < need || length.mm(unit) > need + unit {
+            *length = Len::Units((need / unit * 4.0).ceil() / 4.0);
+        }
     }
 }
 
@@ -178,8 +210,17 @@ mod tests {
             assert!(!i.lines.is_empty() && i.lines.iter().flatten().flatten().all(|v| v.abs() <= 1.0001), "{}", i.name);
             // Slopes go down from somewhere.
             let mut c = City::default();
-            let high = DVec3::Z * if i.name == "Slope down" { 100.0 } else { 0.0 };
-            c.apply(Command::Lay(vec![Laid::new(i.kind.clone(), Own::new(), On::Ground(high, 0.0))])).unwrap_or_else(|e| panic!("{}: {e}", i.name));
+            let high = DVec3::Z * if i.name == "Slope down" || i.name == "Road down" { 100.0 } else { 0.0 };
+            c.apply(Command::Lay(vec![Laid::new(i.kind.clone(), i.own.clone(), On::Ground(high, 0.0))])).unwrap_or_else(|e| panic!("{}: {e}", i.name));
+            // A road stays one that can be laid with more lanes and a wide pavement.
+            if track::is_road(&i.own) {
+                let mut own = i.own.clone();
+                own.extend([("cars".to_string(), 2.into()), ("width".to_string(), Fields::road_width(2, 40.0).into())]);
+                let mut kind = i.kind.clone();
+                grow(&mut kind, &own, &city.track().fields, city.track().unit);
+                let mut c = City::default();
+                c.apply(Command::Lay(vec![Laid::new(kind, own, On::Ground(high, 0.0))])).unwrap_or_else(|e| panic!("wide {}: {e}", i.name));
+            }
             assert_eq!(kit.items.iter().filter(|j| j.name == i.name).count(), 1);
         }
     }

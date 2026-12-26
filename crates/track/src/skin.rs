@@ -1,7 +1,7 @@
 //! What track looks like: triangles for a piece and for the pillars under it.
 //! Light enough for a whole city, and not meant to be printed.
 
-use crate::{Fields, Kind, Post, Section, Sides, Solid, Spot, size};
+use crate::{Fields, Kind, LANE, Port, Post, Section, Sides, Solid, Spot, cross::Level, size};
 use glam::{DVec2, DVec3, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +16,14 @@ pub enum Part {
     Roof,
     /// What a buffer stop is painted with.
     Stop,
+    /// The walls at the mouth of a tunnel.
+    Stone,
+    /// The inside of a tunnel.
+    Lining,
+    /// The sides of a bridge.
+    Girder,
+    /// The boards of a level crossing.
+    Deck,
 }
 
 /// Triangles in millimetres, as seen from `from`.
@@ -45,15 +53,9 @@ impl Skin {
     }
 
     /// Draws an outline along the track. It goes counterclockwise, with x to
-    /// the left and y up. Low track gets sides that reach the ground.
+    /// the left and y up.
     fn sweep(&mut self, spots: &[Spot], outline: &[DVec2], part: Part) {
-        let place = |s: &Spot, q: DVec2| {
-            let mut p = s.at(q.x, q.y);
-            if q.y <= 0.0 && s.p.z < size::LOWEST {
-                p.z = p.z.min(0.0);
-            }
-            p
-        };
+        let place = |s: &Spot, q: DVec2| s.at(q.x, q.y);
         for (i, a) in outline.iter().enumerate() {
             let b = outline[(i + 1) % outline.len()];
             let d = (b - a).normalize();
@@ -92,10 +94,15 @@ fn head(f: &Fields) -> f64 {
 pub fn piece(solid: &Solid) -> Skin {
     let mut out = Skin::new(solid.at);
     let f = &solid.fields;
+    if f.is_road() {
+        out.road(solid);
+        return out;
+    }
     let (half, h) = (f.half(), f.height);
     let [low, high] = size::sleepers(f);
     let slope = (h * 0.6).min(f.width * 0.12);
-    let bed = [DVec2::new(-half, 0.0), DVec2::new(half, 0.0), DVec2::new(half - slope, h), DVec2::new(slope - half, h)];
+    // A little into the ground, which only follows it from metre to metre.
+    let bed = [DVec2::new(-half, -1.2), DVec2::new(half, -1.2), DVec2::new(half - slope, h), DVec2::new(slope - half, h)];
     let foot = if f.section == Section::Flat { high - 0.2 } else { h };
     let top = size::running(f).max(foot + 0.5);
     let side = (f.gauge + head(f)) / 2.0;
@@ -167,6 +174,146 @@ impl Skin {
     }
 }
 
+/// How far a road goes into the ground.
+const DEEP: f64 = -1.2;
+/// How thick lines on a road are.
+const LINE: f64 = 0.4;
+
+impl Skin {
+    fn road(&mut self, solid: &Solid) {
+        let f = &solid.fields;
+        if let Kind::Meet { .. } = solid.kind {
+            return self.meet(solid);
+        }
+        let (kerb, half, h) = (f.kerb(), f.half(), f.height);
+        for r in solid.routes.iter().filter(|r| r.spots.len() > 1) {
+            self.sweep(&r.spots, &rect([-kerb, kerb], [DEEP, h]), Part::Bed);
+            for k in [-1.0, 1.0] {
+                self.sweep(&r.spots, &rect([(k * kerb).min(k * half), (k * kerb).max(k * half)], [DEEP, h + f.rail]), Part::Rail);
+            }
+            let l = r.length();
+            let mut dashes = |x: f64| {
+                let n = (l / 48.0).round().max(1.0);
+                for i in 0..n as usize {
+                    let at = l / n * (i as f64 + 0.5);
+                    self.sweep(&r.part((at - 11.0).max(0.0), (at + 11.0).min(l)), &rect([x - 0.9, x + 0.9], [h - LINE, h + LINE]), Part::Tie);
+                }
+            };
+            if f.cars == 1 {
+                dashes(0.0);
+            } else {
+                for i in 1..f.cars {
+                    dashes(LANE * i as f64);
+                    dashes(-LANE * i as f64);
+                }
+                for x in [-2.0, 2.0] {
+                    self.sweep(&r.spots, &rect([x - 0.8, x + 0.8], [h - LINE, h + LINE]), Part::Tie);
+                }
+            }
+        }
+    }
+
+    /// A flat top with corners against the clock, all of them seen from `mid`.
+    fn fan(&mut self, mid: DVec3, around: &[DVec3], part: Part) {
+        let m = self.push(mid, DVec3::Z, part);
+        let k: Vec<u32> = around.iter().map(|p| self.push(*p, DVec3::Z, part)).collect();
+        self.tris.extend(k.windows(2).map(|w| [m, w[0], w[1]]));
+    }
+
+    fn meet(&mut self, solid: &Solid) {
+        let f = &solid.fields;
+        let (kerb, half, h) = (f.kerb(), f.half(), f.height);
+        let across = solid.routes[0].spot(solid.routes[0].length() / 2.0);
+        let (mid, long) = (across.p, solid.routes[0].length() / 2.0);
+        let (x, y) = (across.t, across.left());
+        let place = |p: DVec2| mid + x * p.x + y * p.y;
+        // Around it against the clock, from the arm ahead: a round corner
+        // between two arms, and a straight side where there is none.
+        let arm = |k: usize| k % 4 != 1 || solid.centers.len() > 3;
+        let turned = |v: DVec2, k: usize| DVec2::from_angle(std::f64::consts::FRAC_PI_2 * k as f64).rotate(v);
+        let mut edge: Vec<DVec3> = vec![];
+        for k in 0..4 {
+            if arm(k) && arm(k + 1) {
+                // Around the corner of the square, with the clock.
+                let r = long - kerb;
+                let spots: Vec<Spot> = (0..=10)
+                    .map(|i| {
+                        let v = DVec2::from_angle(-std::f64::consts::FRAC_PI_2 * (1.0 + i as f64 / 10.0));
+                        let (at, t) = (turned(DVec2::splat(long) + v * r, k), turned(v.perp(), k) * -1.0);
+                        Spot { p: place(at), t: x * t.x + y * t.y, u: DVec3::Z, s: 0.0 }
+                    })
+                    .collect();
+                // Its pavement is to the right, on the side of the corner.
+                edge.extend(spots.iter().map(|s| s.p + DVec3::Z * h));
+                self.sweep(&spots, &rect([kerb - half, 0.0], [DEEP, h + f.rail]), Part::Rail);
+            } else if arm(k) {
+                // Along the side that has no arm. That arm would be next.
+                let ends = [DVec2::new(long, kerb), DVec2::new(-long, kerb)].map(|p| turned(p, k));
+                let t = turned(-DVec2::X, k);
+                let spots = ends.map(|p| Spot { p: place(p), t: x * t.x + y * t.y, u: DVec3::Z, s: 0.0 });
+                edge.extend(spots.iter().map(|s| s.p + DVec3::Z * h));
+                self.sweep(&spots, &rect([kerb - half, 0.0], [DEEP, h + f.rail]), Part::Rail);
+            }
+        }
+        edge.push(edge[0]);
+        self.fan(mid + DVec3::Z * h, &edge, Part::Bed);
+        // Where people walk over the road.
+        for p in &solid.centers {
+            let s = Spot { p: p.pos - p.dir() * 9.0, t: p.dir(), u: DVec3::Z, s: 0.0 };
+            let n = (kerb * 2.0 / 9.0).floor() as usize;
+            for i in 0..n {
+                let at = (i as f64 + 0.5 - n as f64 / 2.0) * 9.0;
+                self.block(&s, 6.5, &rect([at - 2.3, at + 2.3], [h - LINE, h + LINE]), Part::Tie);
+            }
+        }
+    }
+}
+
+/// Round ends for roads that go nowhere, to turn back.
+pub fn caps(all: &[(Port, Fields)]) -> Skin {
+    let mut out = Skin::new(DVec3::ZERO);
+    for (p, f) in all {
+        let (t, left) = (p.dir().with_z(0.0).normalize_or(DVec3::X), DVec3::Z.cross(p.dir()).normalize_or(DVec3::Y));
+        // From its right side around to its left one.
+        let spots: Vec<Spot> = (0..=20)
+            .map(|i| {
+                let (s, c) = (std::f64::consts::PI * (i as f64 / 20.0 - 0.5)).sin_cos();
+                Spot { p: p.pos + (t * c + left * s) * f.kerb(), t: left * c - t * s, u: DVec3::Z, s: 0.0 }
+            })
+            .collect();
+        out.sweep(&spots, &rect([f.kerb() - f.half(), 0.0], [-12.0, f.height + f.rail]), Part::Rail);
+        let edge: Vec<DVec3> = spots.iter().map(|s| s.p + DVec3::Z * f.height).collect();
+        out.fan(p.pos + DVec3::Z * f.height, &edge, Part::Bed);
+    }
+    out
+}
+
+/// The boards that take a road over rails, and the posts of its barriers.
+pub fn decks(all: &[Level]) -> Skin {
+    let mut out = Skin::new(DVec3::ZERO);
+    for l in all.iter().filter(|l| !matches!(l.road.kind, Kind::Meet { .. })) {
+        let f = &l.road.fields;
+        out.sweep(&l.deck(), &rect([-f.half() + 0.4, f.half() - 0.4], [DEEP, f.height - 0.3]), Part::Deck);
+        for s in barriers(l) {
+            out.block(&s, 1.6, &rect([-1.6, 1.6], [0.0, 20.0]), Part::Trim);
+        }
+    }
+    out
+}
+
+/// Where the barriers of a level crossing stand: one on the right of each way
+/// up to it, looking ahead.
+pub fn barriers(l: &Level) -> [Spot; 2] {
+    let r = &l.road.routes[l.route];
+    let side = l.road.fields.kerb() + 4.0;
+    let (a, b) = (r.spot((l.from - 2.0).max(0.0)), r.spot((l.to + 2.0).min(r.length())));
+    let up = |s: Spot, k: f64| Spot { p: s.at(-side * k, l.road.fields.height), t: (s.t * k).with_z(0.0).normalize_or(DVec3::X), u: DVec3::Z, s: s.s };
+    [up(a, 1.0), up(b, -1.0)]
+}
+
+/// Pillars go a little into the ground, because it is not even.
+const FOOT: f64 = -8.0;
+
 /// Pillars from the ground up to the track, so wide.
 pub fn pillars(posts: &[Post], wide: f64) -> Skin {
     let mut out = Skin::new(DVec3::ZERO);
@@ -174,15 +321,140 @@ pub fn pillars(posts: &[Post], wide: f64) -> Skin {
         let s = &p.spot;
         // They stand upright, however the track leans.
         let ahead = DVec3::new(s.t.x, s.t.y, 0.0).normalize_or(DVec3::X);
-        let up = Spot { p: DVec3::new(s.p.x, s.p.y, 0.0), t: ahead, u: DVec3::Z, s: 0.0 };
-        let top = s.p.z + 0.3;
+        let up = Spot { p: DVec3::new(s.p.x, s.p.y, p.ground), t: ahead, u: DVec3::Z, s: 0.0 };
+        let top = s.p.z - p.ground + 0.3;
         if p.apart > 0.0 {
             for x in [-p.apart, p.apart] {
-                out.block(&up, wide / 2.0, &rect([x - wide / 2.0, x + wide / 2.0], [0.0, top]), Part::Pillar);
+                out.block(&up, wide / 2.0, &rect([x - wide / 2.0, x + wide / 2.0], [FOOT, top]), Part::Pillar);
             }
             out.block(&up, wide / 2.0, &rect([-p.apart, p.apart], [top - wide * 0.8, top]), Part::Pillar);
         } else {
-            out.block(&up, wide / 2.0, &rect([-wide * 0.8, wide * 0.8], [0.0, top]), Part::Pillar);
+            out.block(&up, wide / 2.0, &rect([-wide * 0.8, wide * 0.8], [FOOT, top]), Part::Pillar);
+        }
+    }
+    out
+}
+
+/// Along a bridge, below and beside its bed.
+pub struct Span {
+    pub spots: Vec<Spot>,
+    pub half: f64,
+    pub height: f64,
+}
+
+pub fn spans(all: &[Span]) -> Skin {
+    let mut out = Skin::new(DVec3::ZERO);
+    for s in all {
+        out.sweep(&s.spots, &rect([0.6 - s.half, s.half - 0.6], [-5.0, -0.2]), Part::Girder);
+        for k in [1.0, -1.0] {
+            let (a, b) = (k * (s.half - 0.4), k * (s.half + 1.4));
+            out.sweep(&s.spots, &rect([a.min(b), a.max(b)], [-7.0, s.height + 5.0]), Part::Girder);
+        }
+    }
+    out
+}
+
+/// How high tunnels are inside.
+pub const BORE: f64 = 62.0;
+/// The upper corners of a tunnel.
+const CORNER: f64 = 14.0;
+/// Half of how thick the wall at a mouth is. It hides where the land is cut.
+const WALL: f64 = 18.0;
+
+/// A tunnel along some track.
+pub struct Bore {
+    pub spots: Vec<Spot>,
+    pub half: f64,
+    pub ends: [Mouth; 2],
+}
+
+pub enum Mouth {
+    /// It goes on in the next piece.
+    Open,
+    /// The track ends inside.
+    Closed,
+    /// The next piece has a tunnel that is only half this wide.
+    Narrower(f64),
+    /// A wall around it, so tall, and on both sides so far from the middle and
+    /// so tall there. The first one is where the right hand is on the way in.
+    Portal { tall: f64, plus: [f64; 2], minus: [f64; 2] },
+}
+
+/// The inside of tunnels, and the walls around their mouths.
+pub fn tunnels(all: &[Bore]) -> Skin {
+    let mut out = Skin::new(DVec3::ZERO);
+    // Tunnels stand upright, however the track leans.
+    let upright = |s: &Spot| {
+        let t = s.t.normalize_or(DVec3::X);
+        Spot { u: (DVec3::Z - t * t.z).normalize_or(DVec3::Z), t, ..*s }
+    };
+    let spots: Vec<Vec<Spot>> = all.iter().map(|b| b.spots.iter().map(upright).collect()).collect();
+    let box_of = |s: &[Spot], room: f64| s.iter().fold((DVec3::MAX, DVec3::MIN), |(a, b), s| (a.min(s.p - room), b.max(s.p + room)));
+    let boxes: Vec<(DVec3, DVec3)> = all.iter().zip(&spots).map(|(b, s)| box_of(s, b.half + 5.0)).collect();
+    for (i, b) in all.iter().enumerate() {
+        let h = b.half;
+        let outline = [DVec2::new(-h, -0.3), DVec2::new(-h, BORE - CORNER), DVec2::new(CORNER - h, BORE), DVec2::new(h - CORNER, BORE), DVec2::new(h, BORE - CORNER), DVec2::new(h, -0.3)];
+        // Where another tunnel branches off, there is no wall between them.
+        let near: Vec<usize> = (0..all.len()).filter(|j| *j != i && boxes[*j].0.cmple(boxes[i].1).all() && boxes[*j].1.cmpge(boxes[i].0).all()).collect();
+        let clear = |p: DVec3| {
+            near.iter().any(|j| {
+                spots[*j].windows(2).any(|w| {
+                    let d = (w[1].p - w[0].p).truncate();
+                    let k = ((p - w[0].p).truncate().dot(d) / d.length_squared().max(1e-9)).clamp(0.0, 1.0);
+                    let at = w[0].p.lerp(w[1].p, k);
+                    let end = (k == 0.0 || k == 1.0) && (p - at).truncate().dot(d).abs() > 1e-6 * d.length();
+                    !end && p.truncate().distance(at.truncate()) < all[*j].half - 1.5 && p.z > at.z - 1.0 && p.z < at.z + BORE - 1.0
+                })
+            })
+        };
+        for k in 0..outline.len() {
+            let (a, c) = (outline[k], outline[(k + 1) % outline.len()]);
+            let d = (c - a).normalize();
+            for w in spots[i].windows(2) {
+                let corners = [w[0].at(a.x, a.y), w[0].at(c.x, c.y), w[1].at(a.x, a.y), w[1].at(c.x, c.y)];
+                if clear(corners.iter().sum::<DVec3>() / 4.0) {
+                    continue;
+                }
+                let n = |s: &Spot| s.left() * d.y - s.u * d.x;
+                let v = [out.push(corners[0], n(&w[0]), Part::Lining), out.push(corners[1], n(&w[0]), Part::Lining), out.push(corners[2], n(&w[1]), Part::Lining), out.push(corners[3], n(&w[1]), Part::Lining)];
+                out.tris.extend([[v[0], v[1], v[2]], [v[1], v[3], v[2]]]);
+            }
+        }
+        for (end, s, into) in [(&b.ends[0], spots[i][0], 1.0), (&b.ends[1], spots[i][spots[i].len() - 1], -1.0)] {
+            match *end {
+                Mouth::Open => {}
+                Mouth::Closed => out.block(&Spot { p: s.p - s.t * into, ..s }, 1.0, &rect([-h - 1.0, h + 1.0], [-1.0, BORE + 1.0]), Part::Stone),
+                Mouth::Narrower(to) => {
+                    for k in [1.0, -1.0] {
+                        let (a, b) = (k * (to - 0.2), k * (h + 1.0));
+                        out.block(&s, 1.0, &rect([a.min(b), a.max(b)], [-1.0, BORE + 1.0]), Part::Stone);
+                    }
+                }
+                Mouth::Portal { tall, plus, minus } => {
+                    // The wall stands upright too.
+                    let t = DVec3::new(s.t.x, s.t.y, 0.0).normalize_or(DVec3::X);
+                    let s = Spot { t, u: DVec3::Z, ..s };
+                    // Left of the track is x here.
+                    let (left, right) = if into > 0.0 { (minus, plus) } else { (plus, minus) };
+                    for (k, [wide, end]) in [(1.0, left), (-1.0, right)] {
+                        if wide > h + 1.0 {
+                            let foot = (h + 22.0).min(wide);
+                            let mut side = vec![DVec2::new(k * h, -WALL), DVec2::new(k * foot, -WALL), DVec2::new(k * wide, end.min(tall)), DVec2::new(k * h, tall)];
+                            if k < 0.0 {
+                                side.reverse();
+                            }
+                            out.block(&s, WALL, &side, Part::Stone);
+                        }
+                        let mut corner = vec![DVec2::new(k * h, BORE - CORNER), DVec2::new(k * h, BORE), DVec2::new(k * (h - CORNER), BORE)];
+                        if k < 0.0 {
+                            corner.reverse();
+                        }
+                        out.block(&s, WALL, &corner, Part::Stone);
+                    }
+                    out.block(&s, WALL, &rect([-h, h], [BORE, tall]), Part::Stone);
+                    out.block(&s, WALL, &rect([-h, h], [-WALL, -0.2]), Part::Stone);
+                }
+            }
         }
     }
     out
@@ -237,15 +509,34 @@ mod tests {
     }
 
     #[test]
+    fn roads_face_outwards() {
+        let own = |n: u32| crate::Own::from_iter([("cars".to_string(), n.into())]);
+        for (n, units) in [(1, 1.0), (2, 1.75)] {
+            let mut t = Track::new(System::Model);
+            let kinds = [Kind::Straight { length: Len::Units(2.0), rise: 20.0 }, Kind::Meet { length: Len::Units(units), arms: 3 }, Kind::Meet { length: Len::Units(units), arms: 4 }];
+            let ids: Vec<u32> = kinds.into_iter().enumerate().map(|(i, k)| t.add(k, None, DVec3::Y * 900.0 * i as f64, 25.0)).collect();
+            ids.iter().for_each(|id| t.piece_mut(*id).unwrap().own = own(n));
+            t.check().unwrap();
+            let solved = t.solve();
+            assert_eq!(solved.open.len(), 2 + 3 + 4);
+            let ends: Vec<_> = solved.open.iter().map(|e| (solved.port(*e).unwrap(), Fields::road(n))).collect();
+            let skins: Vec<Skin> = solved.pieces.iter().map(|p| piece(p)).chain([caps(&ends)]).collect();
+            for s in &skins {
+                for [a, b, c] in s.tris.iter().map(|t| t.map(|i| i as usize)) {
+                    let n = (s.at[b] - s.at[a]).cross(s.at[c] - s.at[a]);
+                    assert!(n.length() < 1e-2 || n.normalize().dot(s.normals[a]) > 0.4, "{:?}: {n} {}", s.parts[a], s.normals[a]);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn nothing_hangs_in_the_air() {
         let t = track();
         let solved = t.solve();
-        // Where it is too low for pillars, the bed reaches down.
-        let s = piece(&solved.pieces[0]);
-        assert!(s.at.iter().any(|p| p.z == 0.0) && s.at.iter().all(|p| p.z >= 0.0));
         let (posts, _) = t.posts(&solved);
         assert!(posts.len() > 4);
         let p = pillars(&posts, t.supports.size);
-        assert!(volume(&p) > 0.0 && p.at.iter().any(|q| q.z == 0.0));
+        assert!(volume(&p) > 0.0 && p.at.iter().any(|q| q.z < 0.0));
     }
 }

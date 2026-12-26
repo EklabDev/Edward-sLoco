@@ -4,11 +4,11 @@
 //!
 //! With a file name, it writes the test city there instead.
 
-use glam::DVec3;
+use glam::{DVec3, Vec2};
 use std::sync::Arc;
 use std::time::Instant;
 use track::{Kind, Len, Own};
-use world::{City, Command, Laid, Map, On, Put, Stock};
+use world::{City, Command, Laid, Dab, Map, On, Put, Stock, Way};
 
 fn time<T>(what: &str, mut f: impl FnMut() -> T) -> T {
     let mut all = vec![];
@@ -33,6 +33,33 @@ fn main() {
         let at = DVec3::new((i % 6) as f64 * 2700.0 - 7000.0, (i / 6) as f64 * 1000.0 - 9000.0, 0.0);
         many.apply(Command::Place(part.clone(), Put::Ground(at, 0.0))).unwrap();
     }
+    // Hills and rivers under all of them.
+    let mut seed = 3u64;
+    let mut dice = |low: f32, high: f32| {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        low + (seed >> 40) as f32 / (1u64 << 24) as f32 * (high - low)
+    };
+    let dab = |c: &mut City, x: f32, z: f32, radius: f32, by: f32| c.apply_in(Command::Dab(Dab { at: Vec2::new(x, z), radius, way: Way::Raise(by) }), Some(1)).unwrap();
+    for _ in 0..90 {
+        let (x, z, r, by) = (dice(-950.0, 950.0), dice(-950.0, 950.0), dice(60.0, 180.0), dice(6.0, 26.0));
+        dab(&mut many, x, z, r, by);
+    }
+    for river in 0..3 {
+        let mut z = -500.0 + 500.0 * river as f32;
+        for i in 0..100 {
+            z += dice(-9.0, 9.0);
+            dab(&mut many, i as f32 * 20.0 - 990.0, z, 30.0, -7.0);
+        }
+    }
+    // A town at the edge, for cars.
+    let own = || Own::from_iter([("cars".to_string(), 1.into())]);
+    let block = |x: i32, y: i32| {
+        let mid = DVec3::new(8500.0 + x as f64 * 640.0, y as f64 * 640.0 - 6400.0, 0.0);
+        let line = || Kind::Straight { length: Len::Units(3.0), rise: 0.0 };
+        [(Kind::Meet { length: Len::Units(1.0), arms: 4 }, mid - DVec3::X * 80.0, 0.0), (line(), mid + DVec3::X * 80.0, 0.0), (line(), mid + DVec3::Y * 80.0, 90.0)].map(|(k, at, yaw)| Laid::new(k, own(), On::Ground(at, yaw)))
+    };
+    many.apply(Command::Lay((0..4).flat_map(|x| (0..20).flat_map(move |y| block(x, y))).collect())).unwrap();
+    many.apply(Command::Cars(200)).unwrap();
     if let Some(file) = std::env::args().nth(1) {
         let piece = many.track().pieces[0].id;
         many.apply(Command::Train(Some(Stock { piece, cars: 6, speed: 140.0 }))).unwrap();
@@ -57,9 +84,20 @@ fn main() {
             c.apply(Command::Edit(vec![(id, kind, Own::new())])).unwrap()
         });
         time("undo", || c.undo());
+        let mut k = 0.0;
+        time("a touch of a brush, 25 m", || {
+            k += 7.0;
+            c.apply(Command::Dab(Dab { at: Vec2::new(k, k), radius: 25.0, way: Way::Raise(0.2) })).unwrap()
+        });
+        time("a touch of a brush, 120 m", || {
+            k += 7.0;
+            c.apply(Command::Dab(Dab { at: Vec2::new(k, k), radius: 120.0, way: Way::Raise(0.2) })).unwrap()
+        });
         let to = end.map_or(On::Ground(DVec3::ZERO, 0.0), On::End);
         time("look at a new piece", || c.preview(&[Laid::new(Kind::Curve { left: true, rise: 0.0 }, Own::new(), to)]).0.len());
         time("warnings and pillars (aside)", || c.survey()());
+        time("level crossings (aside)", || track::cross::levels(c.solved()).0.len());
+        time("advice alone", || c.track().advice(c.solved()).len());
         let text = time("save", || c.save());
         time("load", || City::load(&text).unwrap());
         println!("  the file has {} KB", text.len() / 1024);

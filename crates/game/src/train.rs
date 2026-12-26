@@ -13,7 +13,7 @@ use world::{Command, Stock};
 pub const MOST: usize = 8;
 
 pub fn plugin(app: &mut App) {
-    app.init_resource::<Yard>().add_systems(Update, (ask.in_set(Step::Change), run.in_set(Step::Move)));
+    app.init_resource::<Yard>().add_systems(Startup, |mut commands: Commands| _ = commands.spawn(SpotLight { intensity: 0.0, range: 120.0, outer_angle: 0.7, inner_angle: 0.3, color: Color::srgb(1.0, 0.93, 0.78), ..default() })).add_systems(Update, (ask.in_set(Step::Change), run.in_set(Step::Move)));
 }
 
 /// The rails as trains see them, and the train on them.
@@ -54,7 +54,7 @@ fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<T
                 let speed = town.city.train().map_or(140.0, |t| t.speed);
                 let under = yard.train.as_ref().map(|t| t.piece());
                 // Where the player points, or where it is, or wherever there is room.
-                let ids = lay.chosen.iter().copied().chain(under).chain(town.city.solved().pieces.iter().map(|p| p.id));
+                let ids = lay.chosen.iter().copied().filter(|id| !town.city.solved().is_road(*id)).chain(under).chain(town.city.solved().pieces.iter().filter(|p| !p.fields.is_road()).map(|p| p.id));
                 catch_up(&mut yard, &town);
                 let made = ids.map(|id| (id, yard.make(&town, id, n.min(MOST)))).reduce(|a, b| if a.1.is_ok() { a } else { b });
                 match made {
@@ -90,6 +90,11 @@ impl Yard {
         self.train.as_ref()?.junction(&self.rails)
     }
 
+    /// In how many seconds the train can be at one of these places.
+    pub fn arrives(&self, places: &[(u32, usize, f64)]) -> f64 {
+        self.train.as_ref().map_or(f64::INFINITY, |t| t.arrives(&self.rails, places).into_iter().fold(f64::INFINITY, f64::min))
+    }
+
     /// How a junction is set, as lines from each end that has a choice.
     pub fn choices(&self, piece: u32) -> Vec<Vec<DVec3>> {
         self.rails.choices(piece)
@@ -98,18 +103,18 @@ impl Yard {
 
 /// Learns about changes of the track. False if the train has to move.
 fn catch_up(yard: &mut Yard, town: &Town) -> bool {
-    if yard.revision == town.city.revision() {
+    if yard.revision == town.city.laid() {
         return true;
     }
-    yard.revision = town.city.revision();
+    yard.revision = town.city.laid();
     yard.rails = Rails::new(town.city.solved(), town.city.switches());
     let Yard { rails, train, .. } = yard;
     train.as_mut().is_none_or(|t| t.stay(rails).is_ok())
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, paint: Res<Paint>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>) {
-    let news = yard.revision != town.city.revision();
+pub fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, paint: Res<Paint>, streets: Res<crate::streets::Streets>, mut meshes: ResMut<Assets<Mesh>>, lamp: Option<Single<(&mut SpotLight, &mut Transform)>>, mut places: Query<&mut Transform, Without<SpotLight>>) {
+    let news = yard.revision != town.city.laid();
     let stays = catch_up(&mut yard, &town);
     let want = town.city.train();
     if news {
@@ -144,11 +149,25 @@ fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard:
     let Yard { rails, train, poses, shown, .. } = &mut *yard;
     poses.clear();
     if let Some(t) = train {
+        t.hold(rails, &streets.used());
         // After a long pause, it does not try to catch up.
         t.step(rails, time.delta_secs_f64().min(0.05));
         *poses = t.poses(rails);
     } else if matches!(*view, View::Seat { .. }) {
         *view = View::Sky;
+    }
+    // Lamps for tunnels, in front of the engine.
+    let dark = poses.first().filter(|p| {
+        let at = world::to_world(p.at);
+        town.city.ground().height(at.x, at.z) > at.y + 3.0
+    });
+    if let Some(lamp) = lamp {
+        let (mut l, mut t) = lamp.into_inner();
+        l.intensity = if dark.is_some() { 6.0e6 } else { 0.0 };
+        if let Some(p) = dark {
+            let at = place(p);
+            *t = Transform::from_translation(at.translation + at.rotation * Vec3::new(3.6, 2.4, 0.0)).with_rotation(at.rotation * Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2));
+        }
     }
     if shown.len() != poses.len() {
         shown.drain(..).for_each(|e| commands.entity(e).despawn());
@@ -169,17 +188,20 @@ fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard:
 /// The vehicle that a ray hits first, and how far away.
 pub fn hit(yard: &Yard, ray: Ray3d, town: &Town) -> Option<(usize, f32)> {
     let v = town.city.track().vehicle;
-    let half = world::to_world(DVec3::new(v.length, -v.width, v.height) / 2.0);
-    let up = size::running(&town.city.track().fields) * world::SCALE;
-    let hits = yard.poses.iter().enumerate().filter_map(|(i, p)| {
-        let back = place(p).compute_affine().inverse();
-        let from = back.transform_point3(ray.origin) - Vec3::Y * (up as f32 + half.y);
-        let to = back.transform_vector3(*ray.direction);
-        let (a, b) = ((-half - from) / to, (half - from) / to);
-        let (near, far) = (a.min(b).max_element(), a.max(b).min_element());
-        (near <= far && far > 0.0).then_some((i, near.max(0.0)))
-    });
+    let up = size::running(&town.city.track().fields);
+    let hits = yard.poses.iter().enumerate().filter_map(|(i, p)| Some((i, meets(p, DVec3::new(v.length, v.width, v.height), up, ray)?)));
     hits.min_by(|a, b| a.1.total_cmp(&b.1))
+}
+
+/// How far away a ray meets a box of this size, so high over a place.
+pub fn meets(p: &Pose, size: DVec3, up: f64, ray: Ray3d) -> Option<f32> {
+    let half = world::to_world(size * DVec3::new(1.0, -1.0, 1.0) / 2.0);
+    let back = place(p).compute_affine().inverse();
+    let from = back.transform_point3(ray.origin) - Vec3::Y * ((up * world::SCALE) as f32 + half.y);
+    let to = back.transform_vector3(*ray.direction);
+    let (a, b) = ((-half - from) / to, (half - from) / to);
+    let (near, far) = (a.min(b).max_element(), a.max(b).min_element());
+    (near <= far && far > 0.0).then_some(near.max(0.0))
 }
 
 const DARK: Color = Color::srgb(0.17, 0.18, 0.2);

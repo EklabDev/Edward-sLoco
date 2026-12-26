@@ -15,7 +15,8 @@
 //!     scroll NOTCHES
 //!     wait SECONDS
 //!     shot FILE.png
-//!     expect pieces N | open N | cars N | chosen N | way N | same | changed | riding | sky | moving
+//!     expect land X Z METRES   how high it is, more or less
+//!     expect pieces N | open N | mouths N | cars N | chosen N | way N | same | changed | riding | sky | moving
 //!     mark              remembers the city for `same` and `changed`
 //!     open FILE.json    a city from anywhere
 //!     clock             begins to measure frames, as fast as they can be
@@ -43,7 +44,10 @@ enum Order {
     Mark,
     Open(String),
     Clock(Option<String>),
+    Land(f32, f32, f32),
     Train,
+    /// The mouse to a car.
+    Car,
     Button(bool),
     Key(KeyCode, bool),
     Scroll(f32),
@@ -63,9 +67,9 @@ pub struct Script {
     frames: Option<Vec<f32>>,
 }
 
-const KEYS: [KeyCode; 34] = {
+const KEYS: [KeyCode; 37] = {
     use KeyCode::*;
-    [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
+    [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
 };
 
 impl Script {
@@ -82,6 +86,7 @@ impl Script {
                 ["over", x, z] => vec![Order::Over(n(x)?, n(z)?)],
                 ["at", x, y] => vec![Order::At(n(x)?, n(y)?)],
                 ["train"] => vec![Order::Train],
+                ["car"] => vec![Order::Car],
                 ["press"] => vec![Order::Button(true)],
                 ["release"] => vec![Order::Button(false)],
                 ["click"] => vec![Order::Button(true), Order::Button(false)],
@@ -99,8 +104,9 @@ impl Script {
                 ["scroll", s] => vec![Order::Scroll(n(s)?)],
                 ["wait", s] => vec![Order::Wait(n(s)?)],
                 ["shot", file] => vec![Order::Shot(file.into())],
-                ["expect", what @ ("riding" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
-                ["expect", what @ ("pieces" | "open" | "cars" | "chosen" | "way"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
+                ["expect", "land", x, z, h] => vec![Order::Land(n(x)?, n(z)?, n(h)?)],
+                ["expect", what @ ("riding" | "driving" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
+                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
                 _ => return Err(bad()),
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
@@ -140,7 +146,7 @@ impl Hands<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>>, frame: Res<bevy::diagnostic::FrameCount>, mut window: Single<(Entity, &mut Window), With<PrimaryWindow>>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut hands: Hands, mut town: ResMut<Town>, yard: Res<Yard>, view: Res<View>, mut exit: MessageWriter<AppExit>) {
+fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>>, frame: Res<bevy::diagnostic::FrameCount>, mut window: Single<(Entity, &mut Window), With<PrimaryWindow>>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut hands: Hands, mut town: ResMut<Town>, yard: Res<Yard>, streets: Res<crate::streets::Streets>, view: Res<View>, mut exit: MessageWriter<AppExit>) {
     let now = time.elapsed_secs();
     if let Some(f) = &mut script.frames {
         f.push(time.delta_secs() * 1000.0);
@@ -160,9 +166,10 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
         exit.write(AppExit::error());
     };
     match order {
-        Order::Over(..) | Order::Train => {
+        Order::Over(..) | Order::Train | Order::Car => {
             let place = match order {
-                Order::Over(x, z) => Some(Vec3::new(x, 0.0, z)),
+                Order::Over(x, z) => Some(Vec3::new(x, town.city.ground().height(x, z), z)),
+                Order::Car => streets.poses.first().map(|p| world::to_world(p.2.at) + Vec3::Y * 0.6),
                 _ => crate::train::middle(&yard).map(|p| p + Vec3::Y),
             };
             match place.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()) {
@@ -201,7 +208,13 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
             }
             _ => fail("the clock was not started".into()),
         },
-        Order::Mark => script.mark = town.city.save(),
+        Order::Land(x, z, h) => {
+            let is = town.city.ground().height(x, z);
+            if (is - h).abs() > 0.5 {
+                fail(format!("expected the land to be {h} m high, and it is {is:.2}"));
+            }
+        }
+        Order::Mark => script.mark = seen(&town),
         Order::Button(down) => {
             let b = MouseButtonInput { button: MouseButton::Left, state: state(down), window };
             hands.all.write(b.into());
@@ -228,11 +241,17 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
             let is = match what.as_str() {
                 "pieces" => solved.pieces.len(),
                 "open" => solved.open.len(),
+                "mouths" => town.city.ground().mouths(),
                 "cars" => yard.cars(),
+                "autos" => streets.poses.len(),
+                // At least so many of them drive.
+                "going" => n.min(streets.traffic.autos.iter().filter(|a| a.speed > 1.0).count()),
+                "closed" => streets.closed(),
+                "driving" => !matches!(*view, View::Auto { .. }) as usize,
                 "chosen" => hands.lay.chosen.len(),
                 "way" => town.city.switches().values().next().copied().unwrap_or(0),
-                "changed" => (town.city.save() == script.mark) as usize,
-                "same" => (town.city.save() != script.mark) as usize,
+                "changed" => (seen(&town) == script.mark) as usize,
+                "same" => (seen(&town) != script.mark) as usize,
                 "riding" => (*view == View::Sky) as usize,
                 "sky" => (*view != View::Sky) as usize,
                 _ => yard.train.as_ref().is_none_or(|t| t.speed() < 1.0) as usize,
@@ -242,6 +261,14 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
             }
         }
     }
+}
+
+/// The city as text, without the number that the next piece will have: that is
+/// not given back by undo.
+fn seen(town: &Town) -> String {
+    let all = town.city.save();
+    let Some((a, b)) = all.split_once("\"next\":") else { return all };
+    format!("{a}{}", b.trim_start_matches(|c: char| c.is_ascii_digit()))
 }
 
 fn state(down: bool) -> ButtonState {

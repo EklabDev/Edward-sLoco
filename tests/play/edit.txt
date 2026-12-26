@@ -22,7 +22,7 @@ mark
 wait 0.5
 expect same
 shot target/play/edit-1-window.png
-at 1156 80
+on Length 8
 click
 wait 0.3
 expect changed
@@ -33,7 +33,7 @@ expect same
 key KeyL
 expect chosen 4
 wait 0.3
-at 1126 164
+on Bed Red
 click
 wait 0.3
 expect changed
@@ -48,7 +48,7 @@ wait 0.2
 click
 expect chosen 1
 wait 0.3
-at 1156 80
+on Length 8
 click
 wait 0.3
 key KeyT

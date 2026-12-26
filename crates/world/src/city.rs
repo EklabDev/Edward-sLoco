@@ -2,13 +2,17 @@
 //! undo, saving and tests all have one place to look.
 
 use crate::clip::{Blueprint, Clip, loosen};
+use crate::ground::Ground;
+use crate::land::{Chunk, Dab, HIGHEST, LOWEST, Land};
 use crate::nets::Nets;
 use crate::{Map, SCALE, to_world};
-use glam::DVec3;
+use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use track::{Attach, End, Fields, Go, Kind, Len, Note, Own, Piece, Port, Post, Solid, Solved, System, Track, between};
+use track::cross::Level;
+use track::skin::{Bore, Span};
 
 /// Where a new piece begins.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -68,6 +72,12 @@ pub enum Command {
     /// Sets a junction to one of its ways.
     Switch(u32, usize),
     Train(Option<Stock>),
+    /// How many cars there should be on the roads.
+    Cars(u32),
+    /// A touch of a brush on the land.
+    Dab(Dab),
+    /// How high all water stands, in metres.
+    Water(f32),
 }
 
 /// Everything that is saved, and that can be undone.
@@ -76,6 +86,28 @@ pub(crate) struct State {
     pub track: Track,
     pub switches: BTreeMap<u32, usize>,
     pub train: Option<Stock>,
+    #[serde(default = "some_cars")]
+    pub cars: u32,
+    /// Saved in its own way.
+    #[serde(skip)]
+    pub land: Option<Land>,
+}
+
+impl State {
+    pub fn land(&self) -> &Land {
+        self.land.as_ref().expect("a city has land")
+    }
+}
+
+/// What follows from a whole city, and takes a moment to find out.
+pub struct Survey {
+    pub notes: Vec<Note>,
+    pub posts: Vec<Post>,
+    pub bores: Vec<Bore>,
+    pub spans: Vec<Span>,
+    /// Level crossings, and road ends that go nowhere.
+    pub levels: Vec<Level>,
+    pub caps: Vec<(Port, Fields)>,
 }
 
 /// One step back or forth: only what differs.
@@ -83,19 +115,34 @@ struct Step {
     pieces: Vec<(Option<Piece>, Option<Piece>)>,
     switches: Option<[BTreeMap<u32, usize>; 2]>,
     train: Option<[Option<Stock>; 2]>,
+    cars: Option<[u32; 2]>,
+    /// Chunks of land by their place, and the water.
+    land: BTreeMap<usize, [Option<Arc<Chunk>>; 2]>,
+    water: Option<[i32; 2]>,
     /// Steps of the same stroke are undone together.
     stroke: Option<u64>,
 }
 
 /// How many steps can be undone.
 const STEPS: usize = 500;
+/// The most cars that there can be.
+pub const MOST_CARS: u32 = 200;
+/// And how many there are if nobody says anything.
+fn some_cars() -> u32 {
+    20
+}
+/// The same for chunks of land, which are larger: about 200 MB.
+const CHUNKS: usize = 10_000;
 
 pub struct City {
     map: Map,
     state: State,
     nets: Nets,
+    ground: Ground,
     /// Goes up with every change.
     revision: u64,
+    /// Goes up with every change that is not only of the land.
+    laid: u64,
     done: Vec<Step>,
     undone: Vec<Step>,
 }
@@ -105,12 +152,13 @@ impl City {
         let mut track = Track::new(System::Model);
         // Colours of the game: bed, steel and wood.
         track.fields.colors = [0, 1, 2];
-        Self::from_state(map, State { track, switches: BTreeMap::new(), train: None })
+        Self::from_state(map, State { track, switches: BTreeMap::new(), train: None, cars: some_cars(), land: Some(Land::new(&map)) })
     }
 
     pub(crate) fn from_state(map: Map, state: State) -> Self {
         let nets = Nets::new(&state.track);
-        Self { map, state, nets, revision: 0, done: vec![], undone: vec![] }
+        let ground = Ground::new(state.land(), &state.track, nets.solved());
+        Self { map, state, nets, ground, revision: 0, laid: 0, done: vec![], undone: vec![] }
     }
     pub(crate) fn state(&self) -> &State {
         &self.state
@@ -132,15 +180,37 @@ impl City {
     pub fn train(&self) -> Option<Stock> {
         self.state.train
     }
+    pub fn cars(&self) -> u32 {
+        self.state.cars
+    }
     pub fn revision(&self) -> u64 {
         self.revision
+    }
+
+    /// The same, but only for the track, the train and the junctions.
+    pub fn laid(&self) -> u64 {
+        self.laid
+    }
+    /// The land with the track on it.
+    pub fn ground(&self) -> &Ground {
+        &self.ground
+    }
+    /// The height of the land at a place of track, in millimetres of track, as
+    /// it is without any track on it.
+    fn bare(&self, p: DVec3) -> f64 {
+        let w = to_world(p);
+        crate::to_track(Vec3::Y * self.state.land().height(w.x, w.z)).z
+    }
+    /// A place of track, put onto the land.
+    pub fn onto(&self, p: DVec3) -> DVec3 {
+        p.with_z(self.bare(p))
     }
 
     /// Another city in the place of this one. For everyone who watches the
     /// revision, that is a change like any other.
     pub fn become_city(&mut self, new: Self) {
-        let revision = self.revision + 1;
-        *self = Self { revision, ..new };
+        let (revision, laid) = (self.revision + 1, self.laid + 1);
+        *self = Self { revision, laid, ..new };
     }
 
     // ---- Changes ----
@@ -157,10 +227,11 @@ impl City {
         let (state, new) = self.changed(command)?;
         let pieces = differences(&self.state.track.pieces, &state.track.pieces);
         for p in pieces.iter().filter_map(|d| d.1.as_ref()) {
+            mixes(&state.track, p)?;
             state.track.check_piece(p).map_err(|e| format!("{}: {e}", state.track.name(p)))?;
         }
-        let nets = self.nets.after(&state.track, &pieces);
-        for p in &nets.solved().pieces {
+        let nets = if pieces.is_empty() { None } else { Some(self.nets.after(&state.track, &pieces)) };
+        for p in nets.iter().flat_map(|n| &n.solved().pieces) {
             // Those that did not change are the same ones as before.
             if self.nets.shared(p.id).is_none_or(|old| !Arc::ptr_eq(old, p)) {
                 self.fits(p)?;
@@ -173,16 +244,24 @@ impl City {
             pieces,
             switches: (state.switches != self.state.switches).then(|| [self.state.switches.clone(), state.switches.clone()]),
             train: (state.train != self.state.train).then_some([self.state.train, state.train]),
+            cars: (state.cars != self.state.cars).then_some([self.state.cars, state.cars]),
+            land: differing(self.state.land(), state.land()),
+            water: (state.land().water != self.state.land().water).then_some([self.state.land().water, state.land().water]),
             stroke,
         };
-        (self.state, self.nets) = (state, nets);
+        self.laid += (!step.pieces.is_empty() || step.switches.is_some() || step.train.is_some()) as u64;
+        self.state = state;
+        if let Some(n) = nets {
+            self.nets = n;
+        }
+        self.settle();
         self.revision += 1;
         self.undone.clear();
         match self.done.last_mut().filter(|s| stroke.is_some() && s.stroke == stroke) {
             Some(last) => last.join(step),
             None => self.done.push(step),
         }
-        if self.done.len() > STEPS {
+        while self.done.len() > STEPS || self.done.len() > 1 && self.done.iter().map(|s| s.land.len()).sum::<usize>() > CHUNKS {
             self.done.remove(0);
         }
         Ok(new)
@@ -222,8 +301,26 @@ impl City {
         if let Some(t) = step.train {
             self.state.train = t[on as usize];
         }
-        self.nets = self.nets.after(&self.state.track, &changes);
+        if let Some(n) = step.cars {
+            self.state.cars = n[on as usize];
+        }
+        if let Some(land) = &mut self.state.land {
+            step.land.iter().for_each(|(k, c)| land.chunks[*k] = c[on as usize].clone());
+            if let Some(w) = step.water {
+                land.water = w[on as usize];
+            }
+        }
+        if !changes.is_empty() {
+            self.nets = self.nets.after(&self.state.track, &changes);
+        }
+        self.settle();
+        self.laid += (!changes.is_empty() || step.switches.is_some() || step.train.is_some()) as u64;
         self.revision += 1;
+    }
+
+    /// Track and land shape each other.
+    fn settle(&mut self) {
+        self.ground = self.ground.after(self.state.land(), &self.state.track, self.nets.solved());
     }
 
     fn changed(&self, command: Command) -> Result<(State, Vec<u32>), String> {
@@ -264,7 +361,11 @@ impl City {
                 }
                 if way == 0 { s.switches.remove(&id) } else { s.switches.insert(id, way) };
             }
+            Command::Train(Some(t)) if self.solved().is_road(t.piece) => return Err("Trains need rails.".into()),
             Command::Train(t) => s.train = t,
+            Command::Cars(n) => s.cars = n.min(MOST_CARS),
+            Command::Dab(d) => s.land.as_mut().ok_or("There is no land.")?.dab(&d)?,
+            Command::Water(to) => s.land.as_mut().ok_or("There is no land.")?.set_water(to)?,
         }
         Ok((s, new))
     }
@@ -351,6 +452,9 @@ impl City {
             let id = track.add(kind, None, q.pos - back, q.yaw);
             let f = &s.fields;
             track.piece_mut(id)?.own = Own::from_iter([("lanes".into(), f.lanes.into()), ("spacing".into(), f.spacing.into()), ("width".into(), f.width.into()), ("gauge".into(), f.gauge.into())]);
+            if f.is_road() {
+                track.piece_mut(id)?.own.insert("cars".into(), f.cars.into());
+            }
             // Lanes are counted from the left of the way ahead, which may be the other way there.
             let lane = if s.first(e.1) { s.lanes - 1 - s.lane(e.1) } else { s.lane(e.1) };
             known.insert(e, End(id, lane * 2 + 1));
@@ -378,6 +482,9 @@ impl City {
             Err(e) => return (vec![], Err(e)),
         };
         for p in track.pieces.iter().filter(|p| new.contains(&p.id)) {
+            if let Err(e) = mixes(&track, p) {
+                return (vec![], Err(e));
+            }
             if let Err(e) = track.check_piece(p) {
                 return (vec![], Err(format!("{}: {e}", track.name(p))));
             }
@@ -403,7 +510,7 @@ impl City {
             let pos = at + track::turn(p.pos, yaw);
             for (to, q) in &ends {
                 let far = pos.truncate().distance(q.pos.truncate());
-                if far < reach && between(p.yaw + yaw + 180.0, q.yaw).abs() < 50.0 && best.is_none_or(|b| far < b.0) {
+                if far < reach && clip.solved.is_road(mine.0) == self.solved().is_road(to.0) && between(p.yaw + yaw + 180.0, q.yaw).abs() < 50.0 && best.is_none_or(|b| far < b.0) {
                     best = Some((far, Put::Join { mine: *mine, to: *to }));
                 }
             }
@@ -420,7 +527,7 @@ impl City {
 
     /// A copy of some pieces, and where its middle is.
     pub fn copy(&self, ids: &BTreeSet<u32>) -> (Blueprint, DVec3) {
-        Blueprint::of(&self.state, self.solved(), ids)
+        Blueprint::of(&self.state, self.solved(), ids, |p| self.onto(p))
     }
 
     /// All pieces that are connected with any of these.
@@ -428,7 +535,7 @@ impl City {
         self.nets.connected(ids)
     }
 
-    /// Whether a piece is on the map and above the ground.
+    /// Whether a piece is on the map, and not too deep or too high.
     fn fits(&self, p: &Solid) -> Result<(), String> {
         let half = p.fields.half();
         p.routes.iter().flat_map(|r| &r.spots).try_for_each(|s| [-half, half].iter().try_for_each(|x| self.is_inside(DVec3 { z: s.p.z, ..s.at(*x, 0.0) })))
@@ -438,23 +545,33 @@ impl City {
         if !self.map.holds(to_world(p)) {
             return Err("That is over the edge of the map.".into());
         }
-        if p.z < -0.5 {
-            return Err("That is below the ground.".into());
+        let y = p.z * SCALE;
+        if y < LOWEST as f64 + 1.0 {
+            return Err("That is too deep below the ground.".into());
+        }
+        if y > HIGHEST as f64 + 50.0 {
+            return Err("That is too high.".into());
         }
         Ok(())
     }
 
     /// What is wrong with the track, and where its pillars are. Takes longer
     /// in a large city, so the answer can be worked out somewhere else.
-    pub fn survey(&self) -> impl FnOnce() -> (Vec<Note>, Vec<Post>) + Send + 'static {
-        let (track, solved) = (self.track().clone(), self.solved().clone());
-        move || (track.advice(&solved), track.posts(&solved).0)
+    pub fn survey(&self) -> impl FnOnce() -> Survey + Send + 'static {
+        let (track, solved, ground) = (self.track().clone(), self.solved().clone(), self.ground.clone());
+        move || {
+            let mut notes = track.advice(&solved);
+            notes.extend(ground.notes());
+            let (bores, spans) = ground.built();
+            let caps = solved.open.iter().filter_map(|e| Some((solved.port(*e)?, solved.piece(e.0)?.fields.clone()))).filter(|c| c.1.is_road()).collect();
+            Survey { levels: track::cross::levels(&solved).0, caps, notes, posts: track.posts_on(&solved, |p| ground.under(p)).0, bores, spans }
+        }
     }
     pub fn advice(&self) -> Vec<Note> {
-        self.track().advice(self.solved())
+        self.survey()().notes
     }
     pub fn posts(&self) -> Vec<Post> {
-        self.track().posts(self.solved()).0
+        self.survey()().posts
     }
 
     // ---- Closing gaps ----
@@ -466,7 +583,7 @@ impl City {
         let near = |a: End| {
             let p = s.port(a)?;
             let far = |b: End| s.port(b).map_or(f64::MAX, |q| p.pos.distance(q.pos) + between(p.yaw + 180.0, q.yaw).abs());
-            s.open.iter().copied().filter(|b| b.0 != a.0).min_by(|x, y| far(*x).total_cmp(&far(*y))).map(|b| (a, b))
+            s.open.iter().copied().filter(|b| b.0 != a.0 && s.is_road(b.0) == s.is_road(a.0)).min_by(|x, y| far(*x).total_cmp(&far(*y))).map(|b| (a, b))
         };
         let (a, b) = from.filter(|e| s.open.contains(e)).and_then(near).or_else(|| self.track().nearest_gap(s)).ok_or("There are no two open ends to join.")?;
         self.join(a, b)
@@ -477,7 +594,7 @@ impl City {
         let (Some(p), Some(q)) = (s.port(a), s.port(b)) else { return Err("That end is gone.".into()) };
         // Like the track that it goes on from.
         let own = self.track().piece(a.0).map(|p| looks(&p.own)).unwrap_or_default();
-        if let Some(way) = self.track().close_with(p, q) {
+        if let Some(way) = self.track().close_with(&own, p, q) {
             let on = |i: usize| if i == 0 { On::End(a) } else { On::Last };
             return Ok(way.kinds.into_iter().enumerate().map(|(i, (kind, more))| Laid::new(kind, own.clone().into_iter().chain(more).collect(), on(i))).collect());
         }
@@ -493,6 +610,13 @@ impl City {
         let start = On::Ground(DVec3::new(-800.0, -360.0, 0.0), 0.0);
         half.into_iter().chain(back).enumerate().map(|(i, kind)| Laid::new(kind, Own::new(), if i == 0 { start } else { On::Last })).collect()
     }
+}
+
+/// Roads do not go on in rails, nor the other way around.
+fn mixes(track: &Track, p: &Piece) -> Result<(), String> {
+    let to = [p.on.map(|a| a.to), if let Kind::Link { to } = p.kind { Some(to) } else { None }];
+    let other = |e: End| track.piece(e.0).is_some_and(|q| track::is_road(&q.own) != track::is_road(&p.own));
+    if to.into_iter().flatten().any(other) { Err("Roads and rails do not go together. They can cross each other.".into()) } else { Ok(()) }
 }
 
 /// The fields that make track look the way it does, without its shape.
@@ -524,6 +648,15 @@ fn lay(track: &mut Track, solved: &Solved, pieces: Vec<Laid>) -> Result<Vec<u32>
         new.push(id);
     }
     Ok(new)
+}
+
+/// The chunks that differ between two lands of the same size.
+fn differing(old: &Land, new: &Land) -> BTreeMap<usize, [Option<Arc<Chunk>>; 2]> {
+    let same = |a: &Option<Arc<Chunk>>, b: &Option<Arc<Chunk>>| match (a, b) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        (a, b) => a.is_none() && b.is_none(),
+    };
+    old.chunks.iter().zip(&new.chunks).enumerate().filter(|(_, (a, b))| !same(a, b)).map(|(k, (a, b))| (k, [a.clone(), b.clone()])).collect()
 }
 
 /// What differs between two lists that are in the order of their ids.
@@ -562,6 +695,15 @@ impl Step {
         if let Some([a, b]) = next.train {
             self.train = Some([self.train.map_or(a, |t| t[0]), b]);
         }
+        if let Some([a, b]) = next.cars {
+            self.cars = Some([self.cars.map_or(a, |t| t[0]), b]);
+        }
+        for (k, [a, b]) in next.land {
+            self.land.entry(k).and_modify(|l| l[1] = b.clone()).or_insert([a, b]);
+        }
+        if let Some([a, b]) = next.water {
+            self.water = Some([self.water.map_or(a, |w| w[0]), b]);
+        }
     }
 }
 
@@ -579,6 +721,7 @@ pub fn millimetres(metres: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Paint, Way};
     use track::{Fork, Sides};
 
     fn one(kind: Kind, on: On) -> Command {
@@ -603,7 +746,9 @@ mod tests {
         let mut c = City::default();
         let edge = On::Ground(DVec3::new(millimetres(490.0), 0.0, 0.0), 0.0);
         assert!(c.apply(one(straight(0.0), edge)).unwrap_err().contains("edge"));
-        assert!(c.apply(one(straight(-30.0), MIDDLE)).unwrap_err().contains("below"));
+        assert!(c.apply(one(straight(-400.0), MIDDLE)).is_err());
+        let deep = On::Ground(DVec3::Z * millimetres(-29.5), 0.0);
+        assert!(c.apply(one(straight(0.0), deep)).unwrap_err().contains("deep"));
         assert_eq!((c.revision(), c.track().pieces.len()), (0, 0));
         // It can still be looked at.
         let (seen, why) = c.preview(&[Laid::new(straight(0.0), Own::new(), edge)]);
@@ -660,7 +805,7 @@ mod tests {
             (seed >> 33) as usize % n
         };
         let mut saw = vec![c.state.clone()];
-        let mut kinds = [0; 7];
+        let mut kinds = [0; 11];
         for turn in 0..400 {
             let ids: Vec<u32> = c.track().pieces.iter().map(|p| p.id).collect();
             let mut some = |n: usize| -> BTreeSet<u32> { if ids.is_empty() { BTreeSet::new() } else { (0..n).map(|_| ids[dice(ids.len())]).collect() } };
@@ -669,7 +814,7 @@ mod tests {
             let yaw = dice(24) as f64 * 15.0;
             let end = (!c.solved().open.is_empty()).then(|| c.solved().open[dice(c.solved().open.len())]);
             let kind = [straight(0.0), Kind::Curve { left: true, rise: 0.0 }, Kind::Curve { left: false, rise: 20.0 }, Kind::Junction { fork: Fork::Left, length: Len::Units(1.0) }][dice(4)].clone();
-            let which = dice(7);
+            let which = dice(11);
             let command = match (which, one, end) {
                 (0, ..) => one_of(kind, On::Ground(spot, yaw)),
                 (1, _, Some(e)) => one_of(kind, On::End(e)),
@@ -683,6 +828,10 @@ mod tests {
                 }
                 (5, Some(_), _) => Command::Move(few, Put::Ground(spot, yaw)),
                 (6, Some(i), _) => Command::Switch(i, dice(3)),
+                (7, ..) => Command::Dab(Dab { at: glam::Vec2::new(dice(700) as f32 - 350.0, dice(700) as f32 - 350.0), radius: 5.0 + dice(60) as f32, way: [Way::Raise(dice(30) as f32 - 12.0), Way::Smooth(0.5), Way::Paint(Paint::Sand)][dice(3)] }),
+                (9, ..) => Command::Lay(vec![Laid::new([straight(0.0), Kind::Meet { length: Len::Units(1.0), arms: 4 }][dice(2)].clone(), road(1), end.filter(|_| dice(2) == 0).map_or(On::Ground(spot, yaw), On::End))]),
+                (10, ..) => Command::Cars(dice(50) as u32),
+                (8, ..) => Command::Water(dice(20) as f32 - 10.0),
                 _ => continue,
             };
             let command = if turn % 50 == 49 { c.close(None).map(Command::Lay).unwrap_or(command) } else { command };
@@ -698,7 +847,7 @@ mod tests {
             afresh(&c);
         }
         assert!(kinds.iter().all(|n| *n > 5), "{kinds:?}");
-        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.train == b.train;
+        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.train == b.train && a.cars == b.cars && a.land == b.land;
         for s in saw.iter().rev().skip(1) {
             assert!(c.undo());
             assert!(same(&c.state, s));
@@ -816,6 +965,41 @@ mod tests {
             let (p, q) = (before.spot(before.length() * i as f64 / 20.0).p, after.spot(after.length() * i as f64 / 20.0).p);
             assert!(p.distance(q) < 3.0, "{p} {q}");
         }
+    }
+
+    fn road(n: u32) -> Own {
+        Own::from_iter([("cars".to_string(), n.into())])
+    }
+
+    #[test]
+    fn roads_and_rails_only_cross() {
+        let mut c = City::default();
+        let rail = c.apply(one(straight(0.0), MIDDLE)).unwrap()[0];
+        let new = |kind, on| Laid::new(kind, road(1), on);
+        // Neither attached, nor by coming near.
+        let l = new(straight(0.0), On::End(End(rail, 1)));
+        assert!(c.preview(std::slice::from_ref(&l)).1.unwrap_err().contains("do not go together"));
+        assert!(c.apply(Command::Lay(vec![l])).is_err());
+        let near = c.apply(Command::Lay(vec![new(straight(0.0), On::Ground(DVec3::X * 640.0, 0.0))])).unwrap()[0];
+        assert_eq!((c.solved().joints.len(), c.solved().open.len()), (0, 4));
+        assert!(c.close(None).is_err() && c.apply(Command::Train(Some(Stock { piece: near, cars: 1, speed: 100.0 }))).is_err());
+        let clip = Clip::new(c.copy(&set(&[near])).0, c.track());
+        assert!(c.snap(&clip, DVec3::X * 960.0, 0.0, &set(&[near]), 200.0).is_none());
+        // A street all around closes like track does, and nothing is wrong with it.
+        c.apply(Command::Remove(set(&[near]))).unwrap();
+        let curve = || Kind::Curve { left: true, rise: 0.0 };
+        let mut kinds = vec![new(Kind::Meet { length: Len::Units(1.0), arms: 3 }, On::Ground(DVec3::new(240.0, 500.0, 0.0), 0.0))];
+        kinds.extend([curve(), straight(0.0), curve(), Kind::Straight { length: Len::Units(1.0), rise: 0.0 }, curve(), straight(0.0)].map(|k| new(k, On::Last)));
+        c.apply(Command::Lay(kinds)).unwrap();
+        let fill = c.close(None).unwrap();
+        assert!(matches!(fill[..], [Laid { kind: Kind::Curve { .. }, .. }]), "{fill:?}");
+        c.apply(Command::Lay(fill)).unwrap();
+        assert_eq!(c.solved().open.len(), 3);
+        assert!(c.advice().is_empty(), "{:?}", c.advice());
+        // Over the rails, there is a level crossing.
+        c.apply(Command::Lay(vec![new(straight(0.0), On::Ground(DVec3::new(320.0, -460.0, 0.0), 90.0))])).unwrap();
+        let s = c.survey()();
+        assert!(s.levels.len() == 1 && s.caps.len() == 3 && s.notes.is_empty(), "{:?}", s.notes);
     }
 
     #[test]

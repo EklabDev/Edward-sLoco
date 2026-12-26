@@ -84,7 +84,7 @@ fn circles_close_and_gaps_are_filled() {
     let s = t.solve();
     let (a, b) = t.nearest_gap(&s).unwrap();
     assert_eq!(s.open.len(), 2);
-    let way = t.close_with(s.port(End(7, 1)).unwrap(), s.port(End(1, 0)).unwrap()).unwrap();
+    let way = t.close_with(&track::Own::new(), s.port(End(7, 1)).unwrap(), s.port(End(1, 0)).unwrap()).unwrap();
     assert!(way.kinds.len() == 1 && way.kinds[0].0 == left() && way.gap < 1e-6);
     // Anything else is closed by a bent piece.
     t.pieces[3].own.insert("angle".into(), 30.0.into());

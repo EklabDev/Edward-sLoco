@@ -7,6 +7,7 @@ mod lay;
 mod map;
 mod play;
 mod rails;
+mod streets;
 mod toy;
 mod train;
 mod ui;
@@ -39,6 +40,12 @@ pub enum Ask {
     Example,
     /// Pieces as they should be. Those of the same stroke are undone together.
     Edit(Vec<(u32, track::Kind, track::Own)>, u64),
+    /// A touch of the brush, here on the land (x and z).
+    Dab(Vec2),
+    /// A larger or smaller brush, by a factor.
+    Size(f32),
+    /// How high all water stands. Those of the same stroke are undone together.
+    Water(f32, u64),
     /// Sets a junction to its next way.
     Switch(Option<u32>),
     All,
@@ -54,7 +61,11 @@ pub enum Ask {
     /// Its speed, in millimetres of track per second.
     Speed(f64),
     Go,
+    /// So many cars on the roads. Those of the same stroke are undone together.
+    Cars(u32, u64),
+    /// Into the train, or into a car.
     Ride,
+    Drive,
     NextSeat,
     Leave,
     Save(String),
@@ -177,7 +188,9 @@ fn main() -> AppExit {
         }
     };
 
-    let window = Window { title: "TrackGame".into(), resolution: WindowResolution::new(1280, 800), ..default() };
+    // Scripts click at places that a narrow second screen has no room for.
+    let position = if script.is_some() { WindowPosition::Centered(MonitorSelection::Primary) } else { WindowPosition::Automatic };
+    let window = Window { title: "TrackGame".into(), resolution: WindowResolution::new(1280, 800), position, ..default() };
     let mut app = App::new();
     app.insert_resource(Door)
         .add_plugins(DefaultPlugins.set(WindowPlugin { primary_window: Some(window), exit_condition: ExitCondition::DontExit, close_when_requested: false, ..default() }))
@@ -190,7 +203,7 @@ fn main() -> AppExit {
         .add_systems(Last, (close, leave).chain())
         .init_resource::<files::Folder>()
         .init_resource::<kit::Kit>()
-        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, camera::plugin, lay::plugin, ui::plugin));
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, camera::plugin, lay::plugin, ui::plugin));
     if let Some(s) = script {
         app.add_plugins(play::Play(s));
     }

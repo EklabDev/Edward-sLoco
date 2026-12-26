@@ -16,14 +16,15 @@ pub struct Blueprint {
 }
 
 impl Blueprint {
-    /// A copy of some pieces, and where its middle was. What they were
+    /// A copy of some pieces, and where its middle was, on the land. So it is
+    /// as high over the land wherever it goes. What they were
     /// attached to outside is let go.
-    pub(crate) fn of(state: &State, solved: &Solved, ids: &BTreeSet<u32>) -> (Self, DVec3) {
+    pub(crate) fn of(state: &State, solved: &Solved, ids: &BTreeSet<u32>, onto: impl Fn(DVec3) -> DVec3) -> (Self, DVec3) {
         let (mut low, mut high) = (DVec3::MAX, DVec3::MIN);
         for s in solved.pieces.iter().filter(|p| ids.contains(&p.id)).flat_map(|p| &p.routes).flat_map(|r| &r.spots) {
             (low, high) = (low.min(s.p), high.max(s.p));
         }
-        let middle = if low.x <= high.x { ((low + high) / 2.0).with_z(0.0) } else { DVec3::ZERO };
+        let middle = if low.x <= high.x { onto((low + high) / 2.0) } else { DVec3::ZERO };
         let mut pieces: Vec<Piece> = state.track.pieces.iter().filter(|p| ids.contains(&p.id)).cloned().collect();
         pieces.retain_mut(|p| {
             let lost = p.on.is_some_and(|a| !ids.contains(&a.to.0)) || matches!(p.kind, Kind::Link { to } if !ids.contains(&to.0));

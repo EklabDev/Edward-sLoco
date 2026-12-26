@@ -1,5 +1,6 @@
 //! Two ways to look at the world: from the sky, and from a seat.
 
+use crate::streets::{self, Streets};
 use crate::train::{self, Yard};
 use crate::{Ask, Pointer, Step, Town};
 use bevy::input::gestures::PinchGesture;
@@ -16,6 +17,8 @@ pub enum View {
     Sky,
     /// In a vehicle, turned so far to the left and up.
     Seat { car: usize, seat: usize, yaw: f32, pitch: f32 },
+    /// The same in a car on the road.
+    Auto { id: u64, seat: usize, yaw: f32, pitch: f32 },
 }
 
 /// A view from above: what it looks at, from which side, how steeply, and from
@@ -62,12 +65,22 @@ fn setup(mut commands: Commands, sky: Res<Sky>) {
     ));
 }
 
-fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sky>, yard: Res<Yard>, mut town: ResMut<Town>, time: Res<Time<Real>>) {
+fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sky>, yard: Res<Yard>, cars: Res<Streets>, mut town: ResMut<Town>, time: Res<Time<Real>>) {
     for a in asked.read() {
         match a {
             Ask::Ride if yard.cars() > 0 => *view = View::Seat { car: 0, seat: 0, yaw: 0.0, pitch: 0.0 },
-            Ask::Ride => town.say(&time, "Put a train on the track first.", true),
+            Ask::Ride | Ask::Drive => match cars.poses.first() {
+                Some((id, ..)) => *view = View::Auto { id: *id, seat: 0, yaw: 0.0, pitch: 0.0 },
+                None => town.say(&time, "Put a train on the track first, or build a road for cars.", true),
+            },
             Ask::NextSeat => {
+                if let View::Auto { id, seat, yaw, pitch } = &mut *view {
+                    *seat += 1;
+                    if cars.pose(*id).is_none_or(|c| *seat >= streets::seats(c.0).len()) {
+                        (*id, *seat) = (cars.next(*id).unwrap_or(*id), 0);
+                    }
+                    (*yaw, *pitch) = (0.0, 0.0);
+                }
                 if let View::Seat { car, seat, yaw, pitch } = &mut *view {
                     *seat += 1;
                     if *seat >= train::seats(*car, &town).len() {
@@ -77,9 +90,10 @@ fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sk
                 }
             }
             Ask::Leave if *view != View::Sky => {
+                let car = if let View::Auto { id, .. } = *view { cars.pose(id).map(|c| world::to_world(c.1.at)) } else { train::middle(&yard) };
                 *view = View::Sky;
-                // Up from where the train is.
-                if let Some(at) = train::middle(&yard) {
+                // Up from where the vehicle is.
+                if let Some(at) = car {
                     sky.aim.focus = at.with_y(0.0);
                     sky.aim.far = sky.aim.far.clamp(40.0, 160.0);
                     sky.now = Aim { far: 15.0, ..sky.aim };
@@ -121,7 +135,7 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
         let far = (aim.far * zoom).clamp(NEAREST, size * 1.7);
         // Towards the place under the mouse.
         let ray = pointer.at.and_then(|at| camera.0.viewport_to_world(&GlobalTransform::from(*camera.1), at).ok());
-        if let Some(p) = ray.and_then(ground) {
+        if let Some(p) = ray.and_then(|r| town.city.ground().hit(r.origin, *r.direction)) {
             let k = 1.0 - far / aim.far;
             aim.focus += (p - aim.focus).clamp_length_max(aim.far * 1.5) * k;
         }
@@ -129,7 +143,10 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     }
     aim.pitch = aim.pitch.clamp(LOWEST, FRAC_PI_2 - 0.02);
     let edge = size / 2.0;
-    aim.focus = aim.focus.clamp(Vec3::new(-edge, 0.0, -edge), Vec3::new(edge, 0.0, edge));
+    aim.focus = aim.focus.clamp(Vec3::new(-edge, f32::MIN, -edge), Vec3::new(edge, f32::MAX, edge));
+    // It looks at the land, or at the water over it.
+    let high = |p: Vec3| town.city.ground().height(p.x, p.z).max(town.city.ground().land().water());
+    aim.focus.y = high(aim.focus);
 
     let k = 1.0 - (-14.0 * dt).exp();
     let Sky { aim, now } = &mut *sky;
@@ -137,28 +154,35 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     now.yaw += (aim.yaw - now.yaw) * k;
     now.pitch += (aim.pitch - now.pitch) * k;
     now.far += (aim.far - now.far) * k;
-    *camera.1 = now.place();
+    let mut place = now.place();
+    // Never inside a hill.
+    if place.translation.xz().abs().max_element() < edge {
+        place.translation.y = place.translation.y.max(high(place.translation) + 1.5);
+    }
+    *camera.1 = place;
 }
 
-/// Where a ray meets the ground.
-pub fn ground(ray: Ray3d) -> Option<Vec3> {
-    let d = -ray.origin.y / ray.direction.y;
-    (d.is_finite() && d > 0.0 && d < 4000.0).then(|| ray.origin + *ray.direction * d)
-}
-
-fn sit(mut view: ResMut<View>, yard: Res<Yard>, town: Res<Town>, pointer: Res<Pointer>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
-    let View::Seat { car, seat, mut yaw, mut pitch } = *view else { return };
-    // The train may be shorter now.
-    let car = car.min(yard.cars().max(1) - 1);
+fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, town: Res<Town>, pointer: Res<Pointer>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+    let (View::Seat { mut yaw, mut pitch, .. } | View::Auto { mut yaw, mut pitch, .. }) = *view else { return };
     if pointer.at.is_some() && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
         yaw = (yaw + pointer.by.x * 0.005 + PI).rem_euclid(2.0 * PI) - PI;
         pitch = (pitch + pointer.by.y * 0.004).clamp(-1.2, 1.2);
     }
-    let new = View::Seat { car, seat, yaw, pitch };
+    let new = match *view {
+        // The train may be shorter now.
+        View::Seat { car, seat, .. } => View::Seat { car: car.min(yard.cars().max(1) - 1), seat, yaw, pitch },
+        View::Auto { id, seat, .. } => View::Auto { id, seat, yaw, pitch },
+        View::Sky => return,
+    };
     if *view != new {
         *view = new;
     }
-    if let Some(at) = train::seat(&yard, &town, car, seat) {
+    let at = match new {
+        View::Seat { car, seat, .. } => train::seat(&yard, &town, car, seat),
+        View::Auto { id, seat, .. } => streets::seat(&cars, id, seat),
+        View::Sky => None,
+    };
+    if let Some(at) = at {
         // Vehicles look along x, and cameras against z.
         camera.translation = at.translation;
         camera.rotation = at.rotation * Quat::from_euler(EulerRot::YXZ, yaw - FRAC_PI_2, pitch - 0.06, 0.0);

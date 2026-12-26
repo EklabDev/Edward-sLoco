@@ -1,6 +1,8 @@
 //! What moves on the track. Lengths are in millimetres of track and times in
 //! seconds. Knows nothing about graphics.
 
+pub mod cars;
+
 use glam::DVec3;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
@@ -38,7 +40,7 @@ impl Leg {
 
 impl Rails {
     pub fn new(solved: &Solved, switches: &Switches) -> Self {
-        let pieces = solved.pieces.iter().map(|p| (p.id, p.clone())).collect();
+        let pieces = solved.pieces.iter().filter(|p| !p.fields.is_road()).map(|p| (p.id, p.clone())).collect();
         let joined = solved.joints.iter().flat_map(|(a, b)| [(*a, *b), (*b, *a)]).collect();
         Self { pieces, joined, switches: switches.clone() }
     }
@@ -128,6 +130,10 @@ impl Rails {
 
 /// How many ways a train can take at a junction. One if there is no choice.
 pub fn ways(piece: &Solid) -> usize {
+    // Cars find their own way.
+    if piece.fields.is_road() {
+        return 1;
+    }
     let from = |k: usize| piece.routes.iter().filter(|r| r.ends.is_some_and(|e| e.contains(&k))).count();
     (0..piece.centers.len()).map(from).max().unwrap_or(1).max(1)
 }
@@ -161,6 +167,8 @@ pub struct Pose {
 const COUPLING: f64 = 4.0;
 /// How long a train waits before it goes back.
 const TURN: f64 = 2.0;
+/// How far from a level crossing a train is out of the way of cars.
+const CLEAR: f64 = 100.0;
 
 /// A train that runs by itself. At the end of the line it goes back.
 #[derive(Clone, Debug)]
@@ -173,6 +181,8 @@ pub struct Train {
     backwards: bool,
     speed: f64,
     waits: f64,
+    /// How far it may go because of cars on a level crossing.
+    held: f64,
     /// As fast as it would like to go.
     pub cruise: f64,
     /// How quickly it gets faster and slower.
@@ -184,7 +194,7 @@ impl Train {
     /// Puts a train on a piece, reaching back over the pieces before it.
     pub fn new(rails: &Rails, piece: u32, cars: Vec<Car>) -> Result<Self, String> {
         let leg = rails.leg((piece, 0, 0), true).ok_or("There is no track there.")?;
-        let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, cruise: 140.0, pull: 25.0, running: true };
+        let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, held: f64::INFINITY, cruise: 140.0, pull: 25.0, running: true };
         t.settle(rails)?;
         Ok(t)
     }
@@ -270,8 +280,9 @@ impl Train {
         // Slow enough to stop where the track does.
         let brake = self.pull * 1.5;
         let free = self.free(rails, self.speed * self.speed / (2.0 * brake) + self.speed * dt + 1.0);
-        self.speed = self.speed.min((2.0 * brake * free).sqrt());
-        let by = (self.speed * dt).min(free);
+        let may = free.min(self.held);
+        self.speed = self.speed.min((2.0 * brake * may).sqrt());
+        let by = (self.speed * dt).min(may);
         self.front += if self.backwards { -by } else { by };
         if self.running && free < 0.5 {
             (self.speed, self.waits) = (0.0, TURN);
@@ -317,6 +328,59 @@ impl Train {
             s -= l.long;
         }
         unreachable!("a train always has a leg")
+    }
+
+    /// How far it is to each of these places, ahead and behind, and to the end
+    /// of the track ahead. Nothing further away than `far` is found.
+    fn away(&self, rails: &Rails, far: f64, places: &[(u32, usize, f64)]) -> (Vec<[f64; 2]>, f64) {
+        let mut legs = self.legs.clone();
+        let (mut low, mut high) = (self.front - self.long(), self.front);
+        let mut total: f64 = legs.iter().map(|l| l.long).sum();
+        while low < far && legs.len() < 400 && let Some(l) = rails.next(legs[0].back()) {
+            legs.push_front(l.back());
+            (low, high, total) = (low + l.long, high + l.long, total + l.long);
+        }
+        while total - high < far && legs.len() < 400 && let Some(l) = rails.next(legs[legs.len() - 1]) {
+            legs.push_back(l);
+            total += l.long;
+        }
+        let mut out = vec![[f64::INFINITY; 2]; places.len()];
+        let mut s = 0.0;
+        for l in &legs {
+            for (k, p) in places.iter().enumerate().filter(|p| (p.1.0, p.1.1) == (l.way.0, l.way.1)) {
+                let at = s + if l.forward { p.2 } else { l.long - p.2 };
+                let (up, down) = if at > high { (at - high, f64::INFINITY) } else if at < low { (f64::INFINITY, low - at) } else { (0.0, 0.0) };
+                let (up, down) = if self.backwards { (down, up) } else { (up, down) };
+                out[k] = [out[k][0].min(up), out[k][1].min(down)];
+            }
+            s += l.long;
+        }
+        let end = if self.backwards { low } else { total - high };
+        (out, if end < far { end } else { f64::INFINITY })
+    }
+
+    /// In how many seconds it can be at each of these places, at the earliest.
+    pub fn arrives(&self, rails: &Rails, places: &[(u32, usize, f64)]) -> Vec<f64> {
+        const SOON: f64 = 40.0;
+        let fast = self.cruise.max(self.speed).max(1.0);
+        let goes = self.running || self.speed > 0.0;
+        let (away, end) = self.away(rails, if goes { fast * SOON + CLEAR } else { CLEAR }, places);
+        let time = |d: f64| if d <= CLEAR { 0.0 } else if goes { (d - CLEAR) / fast } else { f64::INFINITY };
+        away.into_iter()
+            .map(|[ahead, behind]| {
+                // It may come back from the end of the track.
+                let back = if behind <= CLEAR { 0.0 } else if self.waits > 0.0 { self.waits + time(behind) } else { end / fast + TURN + time(behind) };
+                time(ahead).min(back)
+            })
+            .collect()
+    }
+
+    /// Makes it stop before the first of these places, as long as it is told so.
+    pub fn hold(&mut self, rails: &Rails, places: &[(u32, usize, f64)]) {
+        self.held = if places.is_empty() { f64::INFINITY } else {
+            let far = self.speed * self.speed / self.pull + 2.0 * CLEAR + 50.0;
+            self.away(rails, far, places).0.iter().map(|d| (d[0] - CLEAR).max(0.0)).fold(f64::INFINITY, f64::min)
+        };
     }
 
     /// The piece under its middle.

@@ -45,12 +45,18 @@ shot target/play/hill-3-chosen.png
 key Delete
 expect pieces 17
 expect open 2
-# Refused below the ground, and nothing changes.
+# A slope into the ground gets a cutting. It can be laid now.
 key Digit5
 wait 0.3
 key KeyN
 over 0 0
 wait 0.3
-shot target/play/hill-4-refused.png
+shot target/play/hill-4-down.png
 click
-expect pieces 17
+expect pieces 18
+key Enter
+key Escape
+wait 0.5
+expect land 41 0 -3.9
+expect mouths 0
+shot target/play/hill-5-cutting.png

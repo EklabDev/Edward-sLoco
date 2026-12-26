@@ -4,6 +4,7 @@ use crate::kit::Kit;
 use crate::lay::Lay;
 use crate::{Ask, Step, Town};
 use bevy::prelude::*;
+use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
 use std::path::PathBuf;
 use world::{Blueprint, City, Map};
 
@@ -53,7 +54,7 @@ impl Folder {
     }
 
     /// Whole or not at all: a crash while writing leaves the old file.
-    fn write(&self, shelf: Shelf, name: &str, text: &str) -> Result<(), String> {
+    pub fn write(&self, shelf: Shelf, name: &str, text: &str) -> Result<(), String> {
         let path = self.path(shelf, name);
         let part = path.with_extension("part");
         let done = std::fs::create_dir_all(path.parent().unwrap()).and_then(|_| std::fs::write(&part, text)).and_then(|_| std::fs::rename(&part, &path));
@@ -153,9 +154,12 @@ fn open(town: &mut Town, lay: &mut Lay, city: City) {
 }
 
 /// Saves by itself a little after a change, and before the game ends.
-fn auto(mut last: Local<(u64, f32, bool)>, town: Res<Town>, folder: Res<Folder>, time: Res<Time<Real>>, exit: MessageReader<AppExit>) {
+fn auto(mut last: Local<(u64, f32, bool)>, mut task: Local<Option<Task<()>>>, town: Res<Town>, folder: Res<Folder>, time: Res<Time<Real>>, exit: MessageReader<AppExit>) {
     let (revision, since, moved) = &mut *last;
     let now = town.city.revision();
+    if !exit.is_empty() && let Some(t) = task.take() {
+        block_on(t);
+    }
     if now == *revision || time.elapsed_secs() - *since < EVERY && exit.is_empty() {
         return;
     }
@@ -168,8 +172,21 @@ fn auto(mut last: Local<(u64, f32, bool)>, town: Res<Town>, folder: Res<Folder>,
     if !std::mem::replace(moved, true) && folder.has(Shelf::Cities, AUTO) {
         _ = std::fs::rename(folder.path(Shelf::Cities, AUTO), folder.path(Shelf::Cities, BEFORE));
     }
-    if let Err(e) = folder.write(Shelf::Cities, AUTO, &town.city.save()) {
-        warn!("{e}");
+    // Beside the game, because a large city takes a moment. Not two at once,
+    // and not when the game is about to end.
+    if let Some(t) = task.take() {
+        block_on(t);
+    }
+    let (text, folder) = (town.city.saver(), folder.clone());
+    let work = move || {
+        if let Err(e) = folder.write(Shelf::Cities, AUTO, &text()) {
+            warn!("{e}");
+        }
+    };
+    if exit.is_empty() {
+        *task = Some(AsyncComputeTaskPool::get().spawn(async move { work() }));
+    } else {
+        work();
     }
 }
 

@@ -1,0 +1,85 @@
+# A street around a block, two level crossings with a train, and cars.
+wait 2
+on Crossroads
+click
+over 0 20
+key Enter
+on Road left
+click
+key Enter
+on Road
+click
+key Enter
+on Road left
+click
+key Enter
+on Road
+click
+on Length 1
+click
+key Enter
+on Road left
+click
+key Enter
+on Road
+click
+on Length 2
+click
+key Enter
+on Road left
+click
+key Enter
+expect pieces 8
+expect open 2
+key Escape
+shot target/play/roads-1-street.png
+# Rails over both streets.
+on Straight
+click
+on Length 8
+click
+over -48 -9.6
+key Enter
+expect pieces 9
+key Escape
+wait 1
+key KeyT
+wait 6
+expect cars 3
+expect moving
+expect going 5
+shot target/play/roads-2-cars.png
+scroll 8
+wait 1.5
+shot target/play/roads-3-close.png
+wait 5
+shot target/play/roads-4-close.png
+# A click on a car is a seat in it.
+car
+click
+wait 0.5
+expect driving
+shot target/play/roads-5-seat.png
+key KeyV
+wait 4
+expect driving
+shot target/play/roads-6-seat.png
+key KeyV
+key KeyV
+wait 0.3
+expect driving
+key Escape
+expect sky
+# Undo takes back what was built, and the cars go with their road.
+mark
+key KeyA
+cmd KeyA
+key Delete
+wait 1
+expect pieces 0
+expect autos 0
+cmd KeyZ
+wait 3
+expect pieces 9
+expect same
+expect going 1

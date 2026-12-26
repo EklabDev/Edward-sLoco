@@ -1,0 +1,190 @@
+# A railway crosses a river and a hill, and undo gives the land back.
+wait 2
+key Digit8
+wait 0.3
+key BracketRight
+key BracketRight
+key BracketRight
+over 45 0
+press
+wait 2.5
+release
+wait 0.3
+shot target/play/land-1-hill.png
+# A river, drawn with the brush.
+on Lower
+click
+key BracketLeft
+key BracketLeft
+key BracketLeft
+key BracketLeft
+over -45 50
+press
+wait 0.3
+over -47 38
+wait 0.3
+over -45 26
+wait 0.3
+over -42 14
+wait 0.3
+over -43 2
+wait 0.3
+over -46 -10
+wait 0.3
+over -48 -22
+wait 0.3
+over -46 -34
+wait 0.3
+over -43 -46
+wait 0.3
+over -44 -58
+wait 0.3
+over -47 -70
+wait 0.3
+release
+wait 0.3
+mark
+shot target/play/land-2-river.png
+# Track, all at one height.
+key Digit1
+over -90 0
+wait 0.2
+click
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+expect pieces 7
+expect mouths 2
+key Escape
+wait 0.7
+shot target/play/land-3-railway.png
+key KeyT
+key KeyF
+wait 1
+shot target/play/land-4-bridge.png
+wait 5
+shot target/play/land-5-mouth.png
+wait 5
+shot target/play/land-6-tunnel.png
+key Escape
+wait 1
+# The land is as it was without the track.
+cmd KeyZ
+cmd KeyZ
+cmd KeyZ
+cmd KeyZ
+cmd KeyZ
+cmd KeyZ
+cmd KeyZ
+cmd KeyZ
+expect pieces 0
+expect mouths 0
+expect same
+wait 0.3
+shot target/play/land-7-back.png
+cmd KeyZ
+expect land -45 0 0
+cmd KeyZ
+expect land 45 0 0
+# The other brushes, and water that rises.
+key Digit8
+wait 0.2
+on Raise
+click
+key BracketRight
+key BracketRight
+over 20 0
+press
+wait 1.5
+release
+on Flatten
+click
+over 38 0
+press
+over 20 0
+wait 1.5
+release
+wait 0.2
+shot target/play/land-8-flat.png
+on Paint
+click
+wait 0.2
+on Snow
+click
+over 20 0
+press
+wait 0.3
+release
+on Smooth
+click
+over 45 10
+press
+wait 1
+release
+wait 0.2
+shot target/play/land-9-painted.png
+mark
+cmd KeyZ
+expect changed
+down ShiftLeft
+cmd KeyZ
+up ShiftLeft
+expect same
+# Water over nearly everything, and back.
+on Water at
+click
+wait 0.3
+expect changed
+shot target/play/land-10-flood.png
+cmd KeyZ
+expect same
+# All of it is there after saving and opening.
+on Cities
+click
+wait 0.3
+on Name
+click
+type Snow
+wait 0.2
+on Save
+click
+wait 0.3
+on Cities
+click
+wait 0.3
+on Small
+click
+wait 0.3
+expect land 20 0 0
+on Cities
+click
+wait 0.3
+on Open Snow
+click
+wait 0.5
+expect same
+# A bank under a slope, or a bridge.
+on Cities
+click
+wait 0.3
+on Small
+click
+wait 0.3
+key Digit4
+over 0 0
+click
+key Escape
+expect land 18 0 1.4
+over 18 0
+click
+wait 0.3
+on Land Bridge it
+click
+wait 0.3
+shot target/play/land-11-left.png
+expect land 18 0 0
+cmd KeyZ
+expect land 18 0 1.4

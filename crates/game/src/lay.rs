@@ -1,8 +1,9 @@
 //! The hand of the player: laying, choosing, moving and copying track with the
 //! mouse and the keyboard.
 
-use crate::camera::{View, ground};
-use crate::kit::Kit;
+use crate::camera::View;
+use crate::kit::{self, Kit};
+use crate::streets::{self, Streets};
 use crate::train::{self, Yard};
 use crate::{Ask, Pointer, Step, Town, toy};
 use bevy::math::DVec3;
@@ -10,13 +11,13 @@ use bevy::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use track::{End, Kind, Len, Own, Solid, skin};
-use world::{Clip, Command, Laid, On, Put, to_track, to_world};
+use world::{Clip, Command, Dab, Laid, On, Put, Way, to_track, to_world};
 
 pub fn plugin(app: &mut App) {
     app.init_resource::<Lay>()
         .init_resource::<Ghost>()
         .add_systems(Startup, setup)
-        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), arrows.in_set(Step::Look)));
+        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), (arrows, ring).in_set(Step::Look)));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -32,7 +33,33 @@ pub enum Tool {
     Join,
     /// Put down copies.
     Paste,
+    /// Shape and paint the land.
+    Land,
 }
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Stroke {
+    Raise,
+    Lower,
+    Smooth,
+    Flatten,
+    Paint,
+}
+
+/// How the land is shaped.
+pub struct Brush {
+    pub stroke: Stroke,
+    /// In metres.
+    pub radius: f32,
+    /// From 1 to 10.
+    pub force: f32,
+    pub paint: world::Paint,
+    /// How high the land was where a stroke began.
+    level: f32,
+    count: u64,
+}
+
+pub const RADIUS: [f32; 2] = [3.0, 120.0];
 
 #[derive(Resource)]
 pub struct Lay {
@@ -53,6 +80,7 @@ pub struct Lay {
     hold: Option<Arc<Clip>>,
     /// Something is on its way from the toolbox, with the button held.
     pub carried: bool,
+    pub brush: Brush,
     /// What a click would do.
     plan: Option<Command>,
     line: Option<Line>,
@@ -97,6 +125,7 @@ impl Default for Lay {
             clip: None,
             hold: None,
             carried: false,
+            brush: Brush { stroke: Stroke::Raise, radius: 25.0, force: 5.0, paint: world::Paint::Sand, level: 0.0, count: 0 },
             plan: None,
             line: None,
             drag: None,
@@ -115,7 +144,10 @@ impl Lay {
 
     /// For another city. What was copied can go there.
     pub fn begin_again(&mut self) {
-        *self = Self { clip: self.clip.take(), ..default() };
+        let mut new = Self { clip: self.clip.take(), ..default() };
+        // Strokes are counted on, because every one has its own number.
+        std::mem::swap(&mut new.brush, &mut self.brush);
+        *self = new;
     }
 
     fn take(&mut self, tool: Tool) {
@@ -125,20 +157,32 @@ impl Lay {
         }
     }
 
+    /// Whether what is laid next is a road.
+    pub fn is_road(&self) -> bool {
+        track::is_road(&self.own)
+    }
+    /// From rails to roads or back. Nothing of the one makes sense for the other.
+    pub fn change_to(&mut self, own: &Own) {
+        if track::is_road(own) != self.is_road() {
+            (self.own, self.end) = (own.clone(), None);
+        }
+    }
+
     /// The frame from where it began to the mouse.
     pub fn frame(&self, pointer: &Pointer) -> Option<Rect> {
         Some(Rect::from_corners(self.frame?, pointer.at?))
     }
 }
 
-fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>, yard: Res<Yard>, kit: Res<Kit>, mut ask: MessageWriter<Ask>) {
+fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>, yard: Res<Yard>, kit: Res<Kit>, lay: Res<Lay>, mut ask: MessageWriter<Ask>) {
     if !pointer.keys {
         return;
     }
     let sky = *view == View::Sky;
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let command = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]);
-    let item = |name: &str| kit.find(name).map_or(Ask::Tool(Tool::Select), Ask::Item);
+    // For roads, the same keys lay roads.
+    let item = |rail: &str, road: &str| kit.find(if lay.is_road() { road } else { rail }).map_or(Ask::Tool(Tool::Select), Ask::Item);
     for k in keys.get_just_pressed() {
         let a = match k {
             _ if command && !sky => continue,
@@ -158,13 +202,16 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>,
             KeyCode::Escape if !sky => Ask::Leave,
             _ if !sky => continue,
             KeyCode::Escape => Ask::Tool(Tool::Select),
-            KeyCode::Digit1 => item("Straight"),
-            KeyCode::Digit2 => item("Curve left"),
-            KeyCode::Digit3 => item("Curve right"),
-            KeyCode::Digit4 => item("Slope up"),
-            KeyCode::Digit5 => item("Slope down"),
+            KeyCode::Digit1 => item("Straight", "Road"),
+            KeyCode::Digit2 => item("Curve left", "Road left"),
+            KeyCode::Digit3 => item("Curve right", "Road right"),
+            KeyCode::Digit4 => item("Slope up", "Road up"),
+            KeyCode::Digit5 => item("Slope down", "Road down"),
             KeyCode::Digit6 => Ask::Tool(Tool::Draw),
             KeyCode::Digit7 => Ask::Tool(Tool::Join),
+            KeyCode::Digit8 => Ask::Tool(Tool::Land),
+            KeyCode::BracketLeft => Ask::Size(1.0 / 1.25),
+            KeyCode::BracketRight => Ask::Size(1.25),
             KeyCode::Enter | KeyCode::NumpadEnter => Ask::Build,
             KeyCode::Backspace | KeyCode::Delete => Ask::Remove,
             KeyCode::KeyN => Ask::Elsewhere,
@@ -183,11 +230,11 @@ const NEAR: f32 = 34.0;
 /// How near an end has to be to another one to jump there, in millimetres.
 const SNAP: f64 = 90.0;
 
-/// The open end under the mouse.
-fn end_at(town: &Town, camera: &Camera, eye: &GlobalTransform, at: Vec2, but: Option<End>) -> Option<End> {
+/// The open end under the mouse, of a road, of rails, or of any of them.
+fn end_at(town: &Town, camera: &Camera, eye: &GlobalTransform, at: Vec2, but: Option<End>, road: Option<bool>) -> Option<End> {
     let solved = town.city.solved();
     let far = |e: &End| Some(camera.world_to_viewport(eye, to_world(solved.port(*e)?.pos)).ok()?.distance(at));
-    solved.open.iter().filter(|e| Some(**e) != but).filter_map(|e| Some((far(e)?, *e))).filter(|f| f.0 < NEAR).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1)
+    solved.open.iter().filter(|e| Some(**e) != but && road.is_none_or(|r| solved.is_road(e.0) == r)).filter_map(|e| Some((far(e)?, *e))).filter(|f| f.0 < NEAR).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1)
 }
 
 /// The piece under a ray, and how far away it is.
@@ -216,7 +263,7 @@ fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, yard: Res<Yard>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
+fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, yard: Res<Yard>, cars: Res<Streets>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
     if *view != View::Sky {
         return;
     }
@@ -252,6 +299,11 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
                 Tool::Select => {
                     let car = train::hit(&yard, ray, &town);
                     let piece = piece_at(&town, ray);
+                    let auto = streets::hit(&cars, ray).filter(|a| car.is_none_or(|c| a.1 < c.1) && piece.is_none_or(|p| a.1 < p.1 + 1.0));
+                    if let Some((id, _)) = auto.filter(|_| !shift && !command) {
+                        *view = View::Auto { id, seat: 0, yaw: 0.0, pitch: 0.0 };
+                        return;
+                    }
                     match (car, piece.map(|p| p.0)) {
                         (Some((car, far)), _) if !shift && !command && piece.is_none_or(|p| far < p.1) => *view = View::Seat { car, seat: 0, yaw: 0.0, pitch: 0.0 },
                         (_, Some(id)) if command => lay.chosen.extend(town.city.connected(&[id].into())),
@@ -264,28 +316,41 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
                         _ => {}
                     }
                 }
-                Tool::Join => match (lay.end, end_at(&town, camera, eye, at, lay.end)) {
+                Tool::Join => match (lay.end, end_at(&town, camera, eye, at, lay.end, lay.end.map(|e| town.city.solved().is_road(e.0)))) {
                     (None, Some(e)) => lay.end = Some(e),
                     (Some(_), Some(_)) => _ = ask.write(Ask::Build),
                     _ => lay.end = None,
                 },
-                Tool::Piece => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now))) {
+                Tool::Piece => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now), Some(lay.is_road()))) {
                     // On from there, instead of from where it was.
                     Some(other) => (lay.end, lay.mine) = (Some(other), 0),
                     None => _ = ask.write(Ask::Build),
                 },
                 Tool::Paste => _ = ask.write(Ask::Build),
-                Tool::Draw => {}
+                Tool::Draw | Tool::Land => {}
             }
         }
         return;
     }
     let Some((at, ray)) = ray else { return };
-    let place = ground(ray).map(to_track);
+    let place = town.city.ground().hit(ray.origin, *ray.direction).map(to_track);
+    if lay.tool == Tool::Land {
+        if let Some(p) = place.filter(|_| !lay.carried) {
+            let p = to_world(p);
+            if buttons.just_pressed(MouseButton::Left) {
+                (lay.brush.level, lay.brush.count) = (p.y, lay.brush.count + 1);
+                lay.down = Some(at);
+            }
+            if buttons.pressed(MouseButton::Left) && lay.down.is_some() {
+                ask.write(Ask::Dab(Vec2::new(p.x, p.z)));
+            }
+        }
+        return;
+    }
     if buttons.just_pressed(MouseButton::Left) && !lay.carried {
         lay.down = Some(at);
         match lay.tool {
-            Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None), to: None, round: false, points: vec![p] }),
+            Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None, Some(lay.is_road())), to: None, round: false, points: vec![p] }),
             Tool::Select if shift => lay.frame = Some(at),
             Tool::Select => {
                 let hit = piece_at(&town, ray).filter(|p| lay.chosen.contains(&p.0));
@@ -304,7 +369,7 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
         if line.points.last().is_none_or(|p| p.distance(place) > 12.0) {
             line.points.push(place);
         }
-        line.to = end_at(&town, camera, eye, at, line.from);
+        line.to = end_at(&town, camera, eye, at, line.from, Some(track::is_road(&lay.own)));
         let long: f64 = line.points.windows(2).map(|w| w[0].distance(w[1])).sum();
         line.round = line.from.is_none() && line.to.is_none() && long > 1000.0 && place.distance(line.points[0]) < 150.0;
     }
@@ -318,44 +383,50 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
     let solved = city.solved();
     lay.end = lay.end.filter(|e| solved.open.contains(e));
     lay.chosen.retain(|id| solved.piece(*id).is_some());
-    let place = || Some(to_track(ground(camera.viewport_to_world(eye, pointer.at?).ok()?)?).with_z(0.0));
-    let near = |but| pointer.at.and_then(|at| end_at(&town, camera, eye, at, but));
+    let place = || {
+        let ray = camera.viewport_to_world(eye, pointer.at?).ok()?;
+        city.ground().hit(ray.origin, *ray.direction).map(to_track)
+    };
+    let near = |but, road| pointer.at.and_then(|at| end_at(&town, camera, eye, at, but, road));
     lay.plan = match lay.tool {
         _ if *view != View::Sky => None,
+        Tool::Land => None,
         Tool::Select => lay.drag.as_ref().filter(|d| d.moved).and_then(|d| {
-            let at = d.middle + place()? - d.from;
+            let at = city.onto(d.middle + place()? - d.from);
             let put = city.snap(&d.clip, at, 0.0, &lay.chosen, SNAP).unwrap_or(Put::Ground(at, 0.0));
             Some(Command::Move(lay.chosen.clone(), put))
         }),
         Tool::Draw => lay.line.as_ref().and_then(|l| {
             let mut made = world::stroke(city, &l.points, l.from, l.to, l.round)?;
             // It looks like the track that it goes on from.
-            let own = l.from.or(l.to).and_then(|e| city.track().piece(e.0)).map(|p| world::city::looks(&p.own)).unwrap_or_default();
+            let own = l.from.or(l.to).and_then(|e| city.track().piece(e.0)).map(|p| &p.own).or(lay.is_road().then_some(&lay.own)).map(world::city::looks).unwrap_or_default();
             made.iter_mut().for_each(|m| m.own.extend(own.clone()));
             Some(Command::Lay(made))
         }),
         Tool::Join => lay.end.and_then(|a| {
-            let Some(b) = near(Some(a)).filter(|b| b.0 != a.0) else {
+            let Some(b) = near(Some(a), Some(solved.is_road(a.0))).filter(|b| b.0 != a.0) else {
                 lay.found = None;
                 return None;
             };
-            if lay.found.as_ref().is_none_or(|f| (f.0, f.1, f.2) != (a, b, city.revision())) {
-                lay.found = Some((a, b, city.revision(), city.join(a, b)));
+            if lay.found.as_ref().is_none_or(|f| (f.0, f.1, f.2) != (a, b, city.laid())) {
+                lay.found = Some((a, b, city.laid(), city.join(a, b)));
             }
             Some(Command::Lay(lay.found.as_ref()?.3.clone().ok()?))
         }),
         Tool::Piece => {
             // Straight from the toolbox, it goes where the mouse is.
-            let end = lay.end.filter(|_| !lay.carried).or_else(|| near(None));
+            let end = lay.end.filter(|_| !lay.carried).or_else(|| near(None, Some(lay.is_road())));
             let on = end.map(On::End).or_else(|| Some(On::Ground(place()?, lay.yaw)));
             on.map(|on| Command::Lay(vec![Laid { mine: if end.is_some() { lay.mine } else { 0 }, ..Laid::new(lay.kind.clone(), lay.own.clone(), on) }]))
         }
         Tool::Paste => lay.hold.as_ref().and_then(|clip| {
             let open = &clip.solved.open;
-            let put = match near(None).filter(|_| !open.is_empty()) {
-                Some(to) => Put::Join { mine: open[lay.mine % open.len()], to },
+            // One of its ends that can go there.
+            let fits = |to: &End| open.iter().filter(|e| clip.solved.is_road(e.0) == solved.is_road(to.0)).count();
+            let put = match near(None, None).filter(|to| fits(to) > 0) {
+                Some(to) => Put::Join { mine: *open.iter().filter(|e| clip.solved.is_road(e.0) == solved.is_road(to.0)).nth(lay.mine % fits(&to))?, to },
                 None => {
-                    let at = place()?;
+                    let at = city.onto(place()?);
                     city.snap(clip, at, lay.yaw, &BTreeSet::new(), SNAP).unwrap_or(Put::Ground(at, lay.yaw))
                 }
             };
@@ -381,6 +452,8 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 if lay.tool != Tool::Piece || lay.kind != item.kind {
                     lay.kind = item.kind.clone();
                 }
+                lay.change_to(&item.own);
+                kit::grow(&mut lay.kind, &lay.own, &town.city.track().fields, town.city.track().unit);
                 lay.take(Tool::Piece);
                 continue;
             }
@@ -396,6 +469,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 if !matches!(p.kind, Kind::Link { .. } | Kind::Path { .. }) {
                     lay.kind = p.kind.clone();
                 }
+                lay.change_to(&p.own);
                 lay.own = p.own.clone();
                 lay.take(Tool::Piece);
                 continue;
@@ -418,6 +492,31 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 lay.end = None;
                 if lay.tool != Tool::Join {
                     lay.take(Tool::Piece);
+                }
+                continue;
+            }
+            Ask::Dab(at) => {
+                let (b, dt) = (&lay.brush, time.delta_secs().min(0.05));
+                let way = match b.stroke {
+                    Stroke::Raise => Way::Raise(b.force * 1.6 * dt),
+                    Stroke::Lower => Way::Raise(b.force * -1.6 * dt),
+                    Stroke::Smooth => Way::Smooth((b.force * 5.0 * dt).min(1.0)),
+                    Stroke::Flatten => Way::Flatten(b.level, (b.force * 1.6 * dt).min(1.0)),
+                    Stroke::Paint => Way::Paint(b.paint),
+                };
+                // Far from the numbers that the panels use for their strokes.
+                if let Err(e) = town.city.apply_in(Command::Dab(Dab { at: *at, radius: b.radius, way }), Some(1 << 40 | b.count)) {
+                    town.say(&time, e, true);
+                }
+                continue;
+            }
+            Ask::Size(by) => {
+                lay.brush.radius = (lay.brush.radius * by).clamp(RADIUS[0], RADIUS[1]);
+                continue;
+            }
+            Ask::Water(to, stroke) => {
+                if let Err(e) = town.city.apply_in(Command::Water(*to), Some(1 << 41 | stroke)) {
+                    town.say(&time, e, true);
                 }
                 continue;
             }
@@ -539,13 +638,17 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                     if lay.tool != Tool::Paste {
                         lay.take(Tool::Select);
                     }
-                    town.say(&time, "The circuit is closed.", false);
+                    let roads = new.iter().any(|id| town.city.solved().is_road(*id));
+                    town.say(&time, if roads { "All ends are joined." } else { "The circuit is closed." }, false);
                 }
             }
             Err(e) => town.say(&time, e, true),
         }
     }
 }
+
+/// So near to the eye that hills do not hide it: track in a tunnel can be seen.
+const THROUGH: f32 = 1.0e8;
 
 /// Track that is not there yet, or that is chosen.
 #[derive(Resource, Default)]
@@ -571,7 +674,7 @@ struct Tints {
 }
 
 fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>, mut gizmos: ResMut<GizmoConfigStore>) {
-    let mut tint = |r, g, b| materials.add(StandardMaterial { base_color: Color::srgba(r, g, b, 0.55), alpha_mode: AlphaMode::Blend, unlit: true, depth_bias: 50.0, ..default() });
+    let mut tint = |r, g, b| materials.add(StandardMaterial { base_color: Color::srgba(r, g, b, 0.55), alpha_mode: AlphaMode::Blend, unlit: true, depth_bias: THROUGH, ..default() });
     commands.insert_resource(Tints { good: tint(0.25, 0.6, 1.0), bad: tint(1.0, 0.25, 0.2), chosen: tint(1.0, 0.8, 0.2) });
     let (config, _) = gizmos.config_mut::<DefaultGizmoConfigGroup>();
     config.line.width = 5.0;
@@ -581,8 +684,8 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
 #[allow(clippy::too_many_arguments)]
 fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>, mut looks: Query<&mut MeshMaterial3d<StandardMaterial>>) {
     let ghost = &mut *ghost;
-    let changed = ghost.revision != town.city.revision();
-    ghost.revision = town.city.revision();
+    let changed = ghost.revision != town.city.laid();
+    ghost.revision = town.city.laid();
     // A little higher, to be seen on top of track that is there.
     let up = Vec3::Y * 0.04;
     let mut show = |p: &Solid, tint: &Handle<StandardMaterial>| {
@@ -656,7 +759,7 @@ fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, v
     let eye = eye.translation();
     let blue = Color::srgb(0.2, 0.55, 1.0);
     let ahead = if *view == View::Sky { None } else { yard.junction() };
-    for p in town.city.solved().pieces.iter().filter(|p| p.routes.len() > 1) {
+    for p in town.city.solved().pieces.iter().filter(|p| p.routes.len() > 1 && !p.fields.is_road()) {
         let far = eye.distance(to_world(p.at));
         // Far away they would only be in the way.
         if far > 260.0 && !lay.chosen.contains(&p.id) && ahead != Some(p.id) {
@@ -675,12 +778,31 @@ fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, v
         return;
     }
     let solved = town.city.solved();
-    for e in &solved.open {
+    // Only those that something can go on from.
+    let road = matches!(lay.tool, Tool::Piece | Tool::Draw).then_some(lay.is_road()).or(if lay.tool == Tool::Join { lay.end.map(|e| solved.is_road(e.0)) } else { None });
+    for e in solved.open.iter().filter(|e| road.is_none_or(|r| solved.is_road(e.0) == r)) {
         let Some(p) = solved.port(*e) else { continue };
         let at = to_world(p.pos + DVec3::Z * 12.0);
         // As large on the screen from far away.
         let long = (eye.distance(at) * 0.045).max(2.0);
         let color = if lay.end == Some(*e) && matches!(lay.tool, Tool::Piece | Tool::Join) { Color::srgb(1.0, 0.55, 0.1) } else { Color::srgb(0.1, 0.75, 0.3) };
         gizmos.arrow(at, at + toy::direction(p.dir()) * long, color).with_tip_length(long * 0.4);
+    }
+}
+
+/// Shows what the brush touches.
+fn ring(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, view: Res<View>, pointer: Res<Pointer>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>) {
+    if *view != View::Sky || lay.tool != Tool::Land {
+        return;
+    }
+    let ground = town.city.ground();
+    let ray = pointer.at.and_then(|at| camera.0.viewport_to_world(camera.1, at).ok());
+    let Some(at) = ray.and_then(|r| ground.hit(r.origin, *r.direction)) else { return };
+    for (k, light) in [(1.0, 1.0), (0.5, 0.5)] {
+        let points = (0..=72).map(|i| {
+            let p = Vec2::new(at.x, at.z) + Vec2::from_angle(i as f32 / 72.0 * std::f32::consts::TAU) * lay.brush.radius * k;
+            Vec3::new(p.x, ground.height(p.x, p.y) + 0.3, p.y)
+        });
+        gizmos.linestrip(points, Color::srgba(1.0, 1.0, 1.0, light));
     }
 }
