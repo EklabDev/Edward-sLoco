@@ -1,0 +1,47 @@
+# Street lamps, windows and headlights at night, the slider for the time, and
+# an hour that is saved with the city. The first steps point at their button.
+wait 1
+on Road
+click
+over -20 0
+click
+key Enter
+key Enter
+key Enter
+key Escape
+on Street lamp
+click
+over -15 6
+click
+over 5 6
+click
+over 25 6
+click
+key Escape
+expect things 3
+hour 22
+wait 3
+expect going 1
+over 5 0
+scroll 12
+wait 1.5
+shot target/play/night-lamps.png
+mark
+hour 13
+on Passes
+click
+wait 1
+expect changed
+on Passes
+click
+key KeyM
+on Cities
+click
+wait 0.3
+on Show the first steps
+click
+on Cities
+click
+wait 0.5
+expect step 1
+shot target/play/night-hint.png

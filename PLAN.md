@@ -1,6 +1,6 @@
 # TrackGame plan
 
-Decisions made 2026-12-25 (section 9). Stages 0 to 5 are built and run on macOS. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
+Decisions made 2026-12-25 (section 9). Stages 0 to 6 are built and run on macOS. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
 
 ## 1. The game
 
@@ -96,7 +96,7 @@ EKCAD works in millimetres with Z up. Bevy uses metres with Y up. The game treat
 | Steam | `steamworks` 0.13 behind our own small wrapper | `bevy-steamworks` still targets Bevy 0.19 |
 | Move and turn handles | Our own | `transform-gizmo-bevy` also still targets 0.19, and we need snapping to track ends anyway |
 | Vehicle movement | Our own, along the track | Vehicles follow a line. A physics engine adds cost and derailments. `avian3d` 0.8 supports 0.20 if we want loose objects later |
-| Sound | `bevy_kira_audio` 0.27 | Supports Bevy 0.20 |
+| Sound | Bevy's own, with sounds made by our code | Loops whose loudness and speed change are all we need, so `bevy_kira_audio` was left out. No files, so no licenses to track |
 
 **Bevy or Godot with Rust?** Godot has a finished visual editor and a stronger interface toolkit. But our main work is a custom in-game editor and generated meshes, where Godot's editor helps less, and all code would cross between two systems. I recommend Bevy. Its cost is a breaking release every few months, so we pin the version and upgrade only between stages.
 
@@ -148,7 +148,9 @@ Each stage ends with something playable.
 
 Decide after stage 1 whether laying track and riding it is fun. It is the heart of the game and the cheapest point to change direction.
 
-**Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One test city, made the same way every time by `crates/world/examples/speed.rs`, is measured at every stage with `tests/speed.txt`. Stages 2 and 3: 60 fps with 2,016 track pieces, from stage 3 on with hills, rivers and while shaping the land, on the Mac used for development; not yet measured on a gaming PC. Stage 4: 200 cars take about 1 ms of each frame (10.2 ms with them, 9.3 ms without, 2,256 pieces), measured on the Mac while another program used most of it. Stage 5: with 1,000 buildings and 1,000 trees added, frames usually take 5 to 6 ms on the same busy Mac, in the town and with everything in view. While shaping the land it was 18 ms, a little over the goal of 16.7 ms, and has to be measured again on an idle computer. In a test without graphics, 100 cars drive for 30 minutes in a town without one that gets stuck.
+**Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One test city, made the same way every time by `crates/world/examples/speed.rs`, is measured at every stage with `tests/speed.txt`. Stages 2 and 3: 60 fps with 2,016 track pieces, from stage 3 on with hills, rivers and while shaping the land, on the Mac used for development; not yet measured on a gaming PC. Stage 4: 200 cars take about 1 ms of each frame (10.2 ms with them, 9.3 ms without, 2,256 pieces), measured on the Mac while another program used most of it. Stage 5: with 1,000 buildings and 1,000 trees added, frames usually take 5 to 6 ms on the same busy Mac, in the town and with everything in view. In a test without graphics, 100 cars drive for 30 minutes in a town without one that gets stuck. Stage 6, on the same Mac when it was less busy: 5 ms in the town and with everything in view, 6 ms at night with lamps, windows and headlights, 10 ms while shaping the land. Not measured yet: 20 trains at once, and a gaming PC.
+
+**How stage 6 was checked:** `tests/play/first.txt` does only what the window with the first steps says, and ends with a ride through a loop. No real beginner has tried it yet, and nobody has judged the sounds by ear.
 
 ## 7. Publishing on Steam
 

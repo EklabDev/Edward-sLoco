@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Goes up when a file from before could not be read anymore, together with a
 /// new step in `update` and a file of the old format in `tests/saves`.
-pub const VERSION: u64 = 4;
+pub const VERSION: u64 = 5;
 const GAME: &str = "TrackGame";
 
 impl City {
@@ -21,10 +21,10 @@ impl City {
 
     /// The same, to be done somewhere else: a large city takes a moment.
     pub fn saver(&self) -> impl FnOnce() -> String + Send + 'static {
-        let (map, state) = (*self.map(), self.state().clone());
+        let (map, state, hour) = (*self.map(), self.state().clone(), self.hour);
         move || {
-            let State { track, switches, train, cars, things, land } = state;
-            json!({ "game": GAME, "version": VERSION, "map": map.size(), "track": track, "switches": switches, "train": train, "cars": cars, "stands": Stands::of(things.values()), "land": land.as_ref().map(crate::Land::save) }).to_string()
+            let State { track, switches, trains, cars, things, land } = state;
+            json!({ "game": GAME, "version": VERSION, "map": map.size(), "track": track, "switches": switches, "trains": trains, "hour": hour, "cars": cars, "stands": Stands::of(things.values()), "land": land.as_ref().map(crate::Land::save) }).to_string()
         }
     }
 
@@ -32,6 +32,7 @@ impl City {
     pub fn load(text: &str) -> Result<Self, String> {
         let mut all = read(text)?;
         let map = Map::new(all["map"].as_f64().ok_or("This city has no map.")? as f32)?;
+        let hour = all["hour"].as_f64().filter(|h| (0.0..24.0).contains(h)).map_or(crate::city::NOON, |h| h as f32);
         let (land, stands) = (all["land"].take(), all["stands"].take());
         let mut state: State = serde_json::from_value(all.take()).map_err(|e| format!("This city cannot be read: {e}"))?;
         state.land = Some(crate::Land::load(&map, &land)?);
@@ -41,7 +42,9 @@ impl City {
         state.things = Arc::new(things.into_iter().map(|t| (t.id, t)).collect());
         state.track.next = state.track.pieces.iter().map(|p| p.id).chain(state.things.keys().copied()).max().unwrap_or(0).max(state.track.next);
         state.track.check()?;
-        Ok(Self::from_state(map, state))
+        let mut city = Self::from_state(map, state);
+        city.hour = hour;
+        Ok(city)
     }
 }
 
@@ -127,9 +130,13 @@ fn read(text: &str) -> Result<Value, String> {
 }
 
 /// Brings a file from an older version up to date, one version at a time.
-fn update(all: Value, _version: u64) -> Value {
+fn update(mut all: Value, version: u64) -> Value {
     // Version 1 had no land. Without any, it is flat. Version 2 had no roads,
-    // and so no cars. Version 3 had no buildings.
+    // and so no cars. Version 3 had no buildings. Version 4 had one train, and
+    // it was always noon.
+    if version < 5 && let Some(t) = all.get_mut("train").map(Value::take).filter(|t| !t.is_null()) {
+        all["trains"] = json!({ "1": t });
+    }
     all
 }
 
@@ -157,7 +164,7 @@ mod tests {
         c.apply(Command::Remove([ids[4]].into())).unwrap();
         c.apply(Command::Lay(c.close(None).unwrap())).unwrap();
         c.apply(Command::Switch(ids[0], 1)).unwrap();
-        c.apply(Command::Train(Some(Stock { piece: ids[2], cars: 3, speed: 140.0 }))).unwrap();
+        c.apply(Command::Train(1, Some(Stock { piece: ids[2], cars: 3, speed: 140.0 }))).unwrap();
         for (x, by) in [(0.0, 12.0), (150.0, -9.0)] {
             c.apply(Command::Dab(Dab { at: Vec2::new(x, 40.0), radius: 45.0, way: Way::Raise(by) })).unwrap();
         }
@@ -169,6 +176,12 @@ mod tests {
         let start = On::Ground(glam::DVec3::new(-80.0, -1000.0, 0.0), 90.0);
         c.apply(Command::Lay(vec![road(line(6.0), start), road(Kind::Meet { length: Len::Units(1.0), arms: 4 }, On::Last), road(line(3.0), On::Last)])).unwrap();
         c.apply(Command::Cars(12)).unwrap();
+        // The beginning of a roller coaster, with its own train.
+        let ride = |kind, more: &[(&str, Value)]| Laid::new(kind, more.iter().map(|(k, v)| (k.to_string(), v.clone())).chain([("coaster".to_string(), "tube".into())]).collect(), On::Last);
+        let first = Laid { on: On::Ground(glam::DVec3::new(-1500.0, 1800.0, 0.0), 0.0), ..ride(Kind::Station { length: Len::Units(3.0), sides: track::Sides::Left, platform: 40.0 }, &[]) };
+        let ids = c.apply(Command::Lay(vec![first, ride(Kind::Loop { radius: 70.0, shift: 40.0 }, &[]), ride(Kind::Straight { length: Len::Units(3.0), rise: 100.0 }, &[("drive", "lift".into()), ("pace", 7.0.into())])])).unwrap();
+        c.apply(Command::Train(2, Some(Stock { piece: ids[0], cars: 4, speed: 140.0 }))).unwrap();
+        c.hour = 21.5;
         // Two houses that look the same, and a tree.
         let at = |what, x: f64| Thing { id: 0, what, at: glam::DVec3::X * x, yaw: 30.0 };
         let look = Arc::new(crate::build::ready()[0][1].clone());
@@ -195,7 +208,7 @@ mod tests {
     fn version_1_can_be_read() {
         let c = City::load(include_str!("../tests/saves/city-1.json")).unwrap();
         assert_eq!((c.track().pieces.len(), c.solved().open.len(), c.map().size()), (18, 0, 500.0));
-        assert_eq!((c.switches().len(), c.train().unwrap().cars), (1, 3));
+        assert_eq!((c.switches().len(), c.trains()[&1].cars), (1, 3));
         assert!(c.ground().land() == &crate::Land::new(c.map()));
         let b = Blueprint::load(include_str!("../tests/saves/blueprint-1.json")).unwrap();
         let mut c = c;
@@ -233,6 +246,19 @@ mod tests {
         assert_eq!((b.pieces.len(), b.things.len()), (8, 3));
     }
 
+    /// Several trains, roller coasters and the time of day came with this one.
+    #[test]
+    fn version_5_can_be_read() {
+        // Before, there was one train.
+        let old = City::load(include_str!("../tests/saves/city-4.json")).unwrap();
+        assert_eq!((old.trains().len(), old.trains()[&1].cars, old.hour), (1, 3, crate::city::NOON));
+        let c = City::load(include_str!("../tests/saves/city-5.json")).unwrap();
+        assert_eq!((c.track().pieces.len(), c.trains().len(), c.hour), (24, 2, 21.5));
+        let last = c.solved().pieces.last().unwrap();
+        assert!(last.fields.is_coaster() && last.fields.drive == track::Drive::Lift && last.fields.pace() == 7.0);
+        assert_eq!(Blueprint::load(include_str!("../tests/saves/blueprint-5.json")).unwrap().pieces.len(), 8);
+    }
+
     #[test]
     #[ignore = "writes the files for the test above when there is a new version"]
     fn write_files() {
@@ -248,8 +274,8 @@ mod tests {
     fn bad_files_are_refused() {
         let good = city().save();
         for (from, to, why) in [
-            ("\"version\":4", "\"version\":99", "newer"),
-            ("\"version\":4", "\"version\":null", "which version"),
+            ("\"version\":5", "\"version\":99", "newer"),
+            ("\"version\":5", "\"version\":null", "which version"),
             ("TrackGame", "Other", "not a file"),
             ("\"map\":500.0", "\"map\":5.0", "between"),
             ("\"gauge\":16.5", "\"gauge\":-3", "gauge"),

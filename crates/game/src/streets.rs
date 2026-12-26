@@ -4,7 +4,7 @@ use crate::camera::View;
 use crate::rails::Paint;
 use crate::toy::Toy;
 use crate::train::{self, Yard};
-use crate::{Ask, Step, Town};
+use crate::{Ask, Step, Town, sky};
 use bevy::math::DVec3;
 use bevy::platform::collections::HashMap;
 use bevy::prelude::*;
@@ -58,6 +58,10 @@ impl Streets {
         self.traffic.find(id).map_or(0.0, |a| a.speed)
     }
     /// How many level crossings are closed.
+    /// Where bells ring, because a train comes.
+    pub fn bells(&self) -> impl Iterator<Item = DVec3> {
+        self.bars.iter().filter(|b| self.gates[b.level].0).map(|b| b.at.p)
+    }
     pub fn closed(&self) -> usize {
         self.gates.iter().filter(|g| g.1 > 0.9).count()
     }
@@ -128,7 +132,7 @@ fn learn(mut commands: Commands, town: Res<Town>, mut streets: ResMut<Streets>, 
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut streets: ResMut<Streets>, yard: Res<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, looks: Res<Looks>, mut places: Query<&mut Transform>) {
+fn drive(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut streets: ResMut<Streets>, yard: Res<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, looks: Res<Looks>, glow: Res<sky::Glow>, mut places: Query<&mut Transform>) {
     let dt = time.delta_secs_f64().min(0.05);
     let Streets { roads, traffic, poses, shown, gates, .. } = &mut *streets;
     let trains: Vec<f64> = roads.levels().iter().map(|l| yard.arrives(&l.rails)).collect();
@@ -158,7 +162,11 @@ fn drive(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut str
         let at = train::place(pose);
         match shown.get(id) {
             Some(e) => if let Ok(mut t) = places.get_mut(*e) { *t = at },
-            None => _ = shown.insert(*id, commands.spawn((Mesh3d(looks.cars[*sort][a.color % COLORS.len()].clone()), MeshMaterial3d(looks.paint.clone()), at)).id()),
+            None => {
+                let new = commands.spawn((Mesh3d(looks.cars[*sort][a.color % COLORS.len()].clone()), MeshMaterial3d(looks.paint.clone()), at)).id();
+                sky::shine(&mut commands, &glow, new, looks.lights[*sort].clone());
+                shown.insert(*id, new);
+            }
         }
     }
 }
@@ -198,6 +206,8 @@ const COLORS: [Color; 7] = [
 #[derive(Resource)]
 struct Looks {
     cars: Vec<Vec<Handle<Mesh>>>,
+    /// Their lamps.
+    lights: Vec<Handle<Mesh>>,
     /// Barriers over one lane and over two.
     bars: [Handle<Mesh>; 2],
     lamp: Handle<Mesh>,
@@ -208,7 +218,8 @@ struct Looks {
 fn setup(mut commands: Commands, paint: Option<Res<Paint>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
     let paint = paint.map_or_else(|| materials.add(StandardMaterial { perceptual_roughness: 0.75, reflectance: 0.3, ..default() }), |p| p.0.clone());
     commands.insert_resource(Looks {
-        cars: (0..SORTS.len()).map(|s| COLORS.iter().map(|c| meshes.add(car(s, *c))).collect()).collect(),
+        cars: (0..SORTS.len()).map(|s| COLORS.iter().map(|c| meshes.add(car(s, *c).mesh())).collect()).collect(),
+        lights: (0..SORTS.len()).filter_map(|s| car(s, RED).glow()).map(|g| meshes.add(g)).collect(),
         bars: [1.0, 2.0].map(|n| meshes.add(bar(n * track::LANE))),
         lamp: meshes.add(Sphere::new(0.22)),
         paint,
@@ -228,7 +239,7 @@ fn bar(long: f64) -> Mesh {
     t.mesh()
 }
 
-fn car(sort: usize, color: Color) -> Mesh {
+fn car(sort: usize, color: Color) -> Toy {
     let [long, base] = SORTS[sort];
     let l = long / 2.0;
     let mut t = Toy::default();
@@ -243,7 +254,9 @@ fn car(sort: usize, color: Color) -> Mesh {
     // Glass between the lower part and the roof, with posts at its corners.
     let mut cabin = |x: [f64; 2], z: [f64; 2], roof: Color| {
         let v = w - 1.4;
-        t.block([x[0] + 0.5, x[1] - 0.5], [-v + 0.4, v - 0.4], z, GLASS);
+        let (x_, y_) = ([x[0] + 0.5, x[1] - 0.5], [-v + 0.4, v - 0.4]);
+        // It is bright in a bus.
+        if sort == 3 { t.lamp(x_, y_, z, GLASS, Color::srgb(0.85, 0.72, 0.5)) } else { t.block(x_, y_, z, GLASS) };
         t.block(x, [-v, v], [z[1], z[1] + 1.5], roof);
         for a in [x[0], x[1] - 1.1] {
             for y in [-v, v - 1.1] {
@@ -265,11 +278,11 @@ fn car(sort: usize, color: Color) -> Mesh {
         t.block([-l - 0.1, 6.6], [-w - 0.5, w + 0.5], [15.0, 18.0], color);
     }
     for y in [-w + 1.2, w - 4.4] {
-        t.block([l - 0.2, l + 0.5], [y, y + 3.2], [6.4, 8.8], LIGHT);
-        t.block([-l - 0.5, -l + 0.2], [y, y + 3.2], [6.4, 8.8], RED);
+        t.lamp([l - 0.2, l + 0.5], [y, y + 3.2], [6.4, 8.8], LIGHT, LIGHT);
+        t.lamp([-l - 0.5, -l + 0.2], [y, y + 3.2], [6.4, 8.8], RED, RED);
     }
     for x in [[l - 0.4, l + 0.9], [-l - 0.9, -l + 0.4]] {
         t.block(x, [-w + 0.3, w - 0.3], [3.4, 5.2], WHITE);
     }
-    t.mesh()
+    t
 }

@@ -41,6 +41,11 @@ impl Nets {
         self.nets.iter().filter(|n| n.pieces.iter().any(|p| ids.contains(&p.id))).flat_map(|n| n.pieces.iter().map(|p| p.id)).collect()
     }
 
+    /// The network that each piece is in, as a number.
+    pub fn numbers(&self) -> HashMap<u32, usize> {
+        self.nets.iter().enumerate().flat_map(|(i, n)| n.pieces.iter().map(move |p| (p.id, i))).collect()
+    }
+
     /// The networks of a track that differs from this one in some pieces.
     pub fn after(&self, track: &Track, changes: &[(Option<Piece>, Option<Piece>)]) -> Self {
         // Everything that changed, and everything that it hangs on.

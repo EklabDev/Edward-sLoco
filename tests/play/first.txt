@@ -1,0 +1,73 @@
+# What a new player does: only what the window with the first steps says, and
+# nothing else. In the end, the player rode through a loop.
+wait 1
+on Cities
+click
+on Show the first steps
+click
+on Cities
+click
+wait 0.3
+expect step 1
+on Coaster station
+click
+wait 0.3
+shot target/play/first-1.png
+over -60 0
+click
+wait 0.5
+expect step 2
+on Chain lift
+click
+key Enter
+wait 0.5
+expect step 3
+on Drop
+click
+key Enter
+wait 0.5
+expect step 4
+on Loop
+click
+key Enter
+wait 0.5
+expect step 5
+on Coaster right
+click
+wait 0.5
+shot target/play/first-2.png
+key Enter
+key Enter
+wait 0.5
+expect step 6
+on Close gap
+click
+wait 0.5
+expect step 7
+expect open 0
+on Put a train on the track
+click
+wait 0.5
+expect step 8
+expect trains 1
+on Ride in it
+click
+wait 0.5
+expect step 9
+expect riding
+wait 20
+shot target/play/first-3.png
+wait 27
+expect lost 0
+expect rounds 1
+expect step 10
+shot target/play/first-4.png
+on Go on by myself
+click
+on Get out
+click
+wait 0.5
+expect sky
+hour 20.2
+wait 1
+shot target/play/first-5.png

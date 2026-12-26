@@ -3,41 +3,94 @@
 use crate::camera::View;
 use crate::rails::Paint;
 use crate::toy::{Toy, direction};
-use crate::{Ask, Step, Town};
+use crate::{Ask, Step, Town, sky};
 use bevy::math::DVec3;
 use bevy::prelude::*;
-use sim::{Car, Pose, Rails, Train};
-use track::{Vehicle, size};
+use sim::{Car, Lost, Pose, Rails, Train};
+use std::collections::HashSet;
+use track::{Kind, Sort, Vehicle, size};
 use world::{Command, Stock};
 
 pub const MOST: usize = 8;
 
 pub fn plugin(app: &mut App) {
-    app.init_resource::<Yard>().add_systems(Startup, |mut commands: Commands| _ = commands.spawn(SpotLight { intensity: 0.0, range: 120.0, outer_angle: 0.7, inner_angle: 0.3, color: Color::srgb(1.0, 0.93, 0.78), ..default() })).add_systems(Update, (ask.in_set(Step::Change), run.in_set(Step::Move)));
+    app.init_resource::<Yard>().add_systems(Startup, steamer).add_systems(Update, (ask.in_set(Step::Change), (pick, run, steam).chain().in_set(Step::Move)));
 }
 
-/// The rails as trains see them, and the train on them.
+/// A train, and what is seen of it.
+pub struct Run {
+    /// Its number in the city, and what the city says about it.
+    pub id: u32,
+    stock: Stock,
+    pub sort: Sort,
+    /// None while there is no room for it.
+    pub train: Option<Train>,
+    /// Where its vehicles are now, what they are like, and how high over the
+    /// middle of the track their wheels stand.
+    pub poses: Vec<Pose>,
+    pub vehicle: Vehicle,
+    up: f64,
+    shown: Vec<Entity>,
+    /// Why it could not go on, as the player was told.
+    pub told: Option<Lost>,
+}
+
+/// The rails as trains see them, and the trains on them.
 #[derive(Resource, Default)]
 pub struct Yard {
     rails: Rails,
     revision: u64,
-    pub train: Option<Train>,
-    /// What the city says about it.
-    stock: Option<Stock>,
-    /// Where its vehicles are now.
-    pub poses: Vec<Pose>,
-    shown: Vec<Entity>,
+    pub runs: Vec<Run>,
+    /// The one that the player drives or rides in, by its number.
+    pub now: u32,
 }
 
 impl Yard {
+    /// The train that the player drives or rides in.
+    pub fn run(&self) -> Option<&Run> {
+        self.runs.iter().find(|r| r.id == self.now && r.train.is_some()).or_else(|| self.runs.iter().find(|r| r.train.is_some()))
+    }
+    pub fn train(&self) -> Option<&Train> {
+        self.run()?.train.as_ref()
+    }
     pub fn cars(&self) -> usize {
-        self.train.as_ref().map_or(0, |t| t.cars().len())
+        self.train().map_or(0, |t| t.cars().len())
+    }
+    /// The trains that are on the track.
+    pub fn trains(&self) -> impl Iterator<Item = (&Run, &Train)> {
+        self.runs.iter().filter_map(|r| Some((r, r.train.as_ref()?)))
+    }
+    /// The next one after the one of now.
+    pub fn next(&self) -> Option<u32> {
+        let ids: Vec<u32> = self.trains().map(|t| t.0.id).collect();
+        let at = ids.iter().position(|i| Some(*i) == self.run().map(|r| r.id))?;
+        Some(ids[(at + 1) % ids.len()])
+    }
+
+    /// The network that the player works on, by one of its pieces: of what is
+    /// chosen, where the next piece goes, or what was laid last.
+    pub fn site(town: &Town, lay: &crate::lay::Lay) -> Option<u32> {
+        let solved = town.city.solved();
+        let runs = |id: &u32| solved.piece(*id).is_some_and(|p| !p.fields.is_road());
+        let last = || solved.pieces.iter().filter(|p| !p.fields.is_road()).map(|p| p.id).max();
+        lay.chosen.iter().copied().find(runs).or(lay.end.map(|e| e.0).filter(runs)).or_else(last)
+    }
+    /// The train on the network of this piece.
+    pub fn on(&self, town: &Town, piece: u32) -> Option<u32> {
+        let nets = town.city.networks();
+        let net = nets.get(&piece)?;
+        self.trains().find(|(_, t)| nets.get(&t.piece()) == Some(net)).map(|t| t.0.id)
     }
 }
 
 /// Which seat somebody looks out of, in millimetres from the vehicle's place.
-pub fn seats(car: usize, town: &Town) -> Vec<DVec3> {
-    let r = size::running(&town.city.track().fields);
+pub fn seats(run: &Run, car: usize) -> Vec<DVec3> {
+    let r = run.up;
+    if run.sort == Sort::Coaster {
+        let l = run.vehicle.length;
+        // In the first car, nobody is in front.
+        return [(0.2, 5.2), (0.2, -5.2), (-0.26, 5.2), (-0.26, -5.2)].map(|(x, y)| DVec3::new(x * l, y, r + 18.5)).into();
+    }
     if car == 0 { vec![DVec3::new(-19.0, 6.5, r + 25.5)] } else { [(16.0, 6.5), (16.0, -6.5), (-12.0, 6.5), (-12.0, -6.5)].map(|(x, y)| DVec3::new(x, y, r + 22.5)).into() }
 }
 
@@ -48,29 +101,52 @@ pub fn place(p: &Pose) -> Transform {
 
 fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, lay: Res<crate::lay::Lay>, time: Res<Time<Real>>) {
     for a in asked.read() {
+        let id = yard.run().map(|r| r.id);
         match *a {
-            Ask::Train(0) => _ = town.city.apply(Command::Train(None)),
-            Ask::Train(n) => {
-                let speed = town.city.train().map_or(140.0, |t| t.speed);
-                let under = yard.train.as_ref().map(|t| t.piece());
-                // Where the player points, or where it is, or wherever there is room.
-                let ids = lay.chosen.iter().copied().filter(|id| !town.city.solved().is_road(*id)).chain(under).chain(town.city.solved().pieces.iter().filter(|p| !p.fields.is_road()).map(|p| p.id));
-                catch_up(&mut yard, &town);
-                let made = ids.map(|id| (id, yard.make(&town, id, n.min(MOST)))).reduce(|a, b| if a.1.is_ok() { a } else { b });
-                match made {
-                    Some((piece, Ok(_))) => _ = town.city.apply(Command::Train(Some(Stock { piece, cars: n.min(MOST), speed }))),
-                    Some((_, Err(e))) => town.say(&time, e, true),
-                    None => town.say(&time, "Lay some track first.", true),
+            Ask::Train(0) => {
+                if let Some(id) = id {
+                    _ = town.city.apply(Command::Train(id, None));
                 }
             }
+            Ask::Train(n) => {
+                let Some(r) = yard.run() else { continue };
+                let under = r.train.as_ref().map(|t| t.piece());
+                // Where it is, or wherever there is room on its track.
+                match yard.room(&town, r.sort, under.into_iter().chain([r.stock.piece]).collect(), Some(r.id), n.min(MOST)) {
+                    Ok(piece) => _ = town.city.apply(Command::Train(r.id, Some(Stock { piece, cars: n.min(MOST), ..r.stock }))),
+                    Err(e) => town.say(&time, e, true),
+                }
+            }
+            Ask::NewTrain => {
+                catch_up(&mut yard, &town);
+                let Some(piece) = Yard::site(&town, &lay) else {
+                    town.say(&time, "Lay some track first.", true);
+                    continue;
+                };
+                let sort = town.city.solved().sort(piece);
+                let cars = if sort == Sort::Coaster { 4 } else { 3 };
+                // A roller coaster begins in its station.
+                let stations = town.city.solved().pieces.iter().filter(|p| sort == Sort::Coaster && matches!(p.kind, Kind::Station { .. })).map(|p| p.id);
+                let chosen = lay.chosen.contains(&piece).then_some(piece);
+                match yard.room(&town, sort, stations.chain(chosen).chain([piece]).collect(), None, cars) {
+                    Ok(piece) => {
+                        let id = town.city.next_train();
+                        if town.city.apply(Command::Train(id, Some(Stock { piece, cars, speed: 140.0 }))).is_ok() {
+                            yard.now = id;
+                        }
+                    }
+                    Err(e) => town.say(&time, e, true),
+                }
+            }
+            Ask::NextTrain => yard.now = yard.next().unwrap_or(yard.now),
             Ask::Speed(v) => {
-                if let Some(t) = town.city.train() {
+                if let Some(t) = id.and_then(|id| town.city.trains().get(&id).copied()) {
                     // One slider, one step to undo.
-                    _ = town.city.apply_in(Command::Train(Some(Stock { speed: v, ..t })), Some(u64::MAX));
+                    _ = town.city.apply_in(Command::Train(id.unwrap(), Some(Stock { speed: v, ..t })), Some(u64::MAX));
                 }
             }
             Ask::Go => {
-                if let Some(t) = &mut yard.train {
+                if let Some(t) = yard.runs.iter_mut().find(|r| Some(r.id) == id).and_then(|r| r.train.as_mut()) {
                     t.running = !t.running;
                 }
             }
@@ -79,118 +155,277 @@ fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<T
     }
 }
 
+/// The train on the track that is chosen is the one to drive.
+fn pick(mut yard: ResMut<Yard>, town: Res<Town>, lay: Res<crate::lay::Lay>, mut last: Local<Option<u32>>) {
+    let first = lay.chosen.iter().next().copied();
+    if first != *last {
+        *last = first;
+        if let Some(id) = first.and_then(|p| yard.on(&town, p)) {
+            yard.now = id;
+        }
+    }
+}
+
 impl Yard {
     fn make(&self, town: &Town, piece: u32, cars: usize) -> Result<Train, String> {
-        let v = town.city.track().vehicle;
-        Train::new(&self.rails, piece, vec![Car { long: v.length, base: v.base }; cars])
+        let f = &town.city.solved().piece(piece).ok_or("That track is gone.")?.fields;
+        let v = town.city.track().vehicle_on(f);
+        let cars = vec![Car { long: v.length, base: v.base }; cars];
+        if f.is_coaster() { Train::coaster(&self.rails, piece, cars) } else { Train::new(&self.rails, piece, cars) }
+    }
+
+    /// A piece for a train to stand on: the first of these, or another one on a
+    /// network without a train. The network of the first one counts most.
+    fn room(&self, town: &Town, sort: Sort, first: Vec<u32>, but: Option<u32>, cars: usize) -> Result<u32, String> {
+        let nets = town.city.networks();
+        let taken: HashSet<usize> = self.trains().filter(|t| Some(t.0.id) != but).filter_map(|t| nets.get(&t.1.piece()).copied()).collect();
+        let solved = town.city.solved();
+        let home = first.last().and_then(|p| nets.get(p)).copied();
+        let all = || first.iter().copied().chain(solved.pieces.iter().map(|p| p.id)).filter(|id| solved.piece(*id).is_some_and(|p| p.fields.sort() == sort) && nets.get(id).is_some_and(|n| !taken.contains(n)));
+        let mut why = None;
+        for id in all().filter(|id| nets.get(id).copied() == home).chain(all().filter(|id| nets.get(id).copied() != home)) {
+            match self.make(town, id, cars) {
+                Ok(_) => return Ok(id),
+                Err(e) => why = why.or(Some(e)),
+            }
+        }
+        Err(why.unwrap_or("There is a train on this track already.".into()))
     }
 
     /// The next junction ahead of the train.
     pub fn junction(&self) -> Option<u32> {
-        self.train.as_ref()?.junction(&self.rails)
+        self.train()?.junction(&self.rails)
     }
 
-    /// In how many seconds the train can be at one of these places.
+    /// In how many seconds a train can be at one of these places.
     pub fn arrives(&self, places: &[(u32, usize, f64)]) -> f64 {
-        self.train.as_ref().map_or(f64::INFINITY, |t| t.arrives(&self.rails, places).into_iter().fold(f64::INFINITY, f64::min))
+        self.trains().flat_map(|t| t.1.arrives(&self.rails, places)).fold(f64::INFINITY, f64::min)
     }
 
     /// How a junction is set, as lines from each end that has a choice.
     pub fn choices(&self, piece: u32) -> Vec<Vec<DVec3>> {
         self.rails.choices(piece)
     }
+
+    /// How heavy somebody in the train feels.
+    pub fn weight(&self) -> f64 {
+        self.train().map_or(1.0, |t| t.weight(&self.rails))
+    }
 }
 
-/// Learns about changes of the track. False if the train has to move.
+/// Learns about changes of the track. Trains that have to move are taken off it.
 fn catch_up(yard: &mut Yard, town: &Town) -> bool {
     if yard.revision == town.city.laid() {
-        return true;
+        return false;
     }
     yard.revision = town.city.laid();
     yard.rails = Rails::new(town.city.solved(), town.city.switches());
-    let Yard { rails, train, .. } = yard;
-    train.as_mut().is_none_or(|t| t.stay(rails).is_ok())
+    let Yard { rails, runs, .. } = yard;
+    for r in runs.iter_mut() {
+        if r.train.as_mut().is_some_and(|t| t.stay(rails).is_err()) {
+            r.train = None;
+        }
+    }
+    true
+}
+
+/// Brings the trains of the city onto the track, and those off it that are gone.
+fn settle(yard: &mut Yard, town: &mut Town, commands: &mut Commands, real: &Time<Real>) {
+    let city = &town.city;
+    let (solved, nets) = (city.solved(), city.networks());
+    let mut gone = vec![];
+    yard.runs.retain_mut(|r| {
+        let stays = city.trains().contains_key(&r.id);
+        if !stays {
+            gone.append(&mut r.shown);
+        }
+        stays
+    });
+    for (id, s) in city.trains() {
+        if !yard.runs.iter().any(|r| r.id == *id) {
+            let sort = if solved.sort(s.piece) == Sort::Coaster { Sort::Coaster } else { Sort::Rails };
+            yard.runs.push(Run { id: *id, stock: *s, sort, train: None, poses: vec![], vehicle: city.track().vehicle, up: 0.0, shown: vec![], told: None });
+        }
+    }
+    yard.runs.sort_by_key(|r| r.id);
+    let mut news = None;
+    // One on each network. Those that are on their way already come first.
+    let mut taken: HashSet<usize> = HashSet::new();
+    for r in &mut yard.runs {
+        let s = city.trains()[&r.id];
+        if (s.piece, s.cars) != (r.stock.piece, r.stock.cars) {
+            (r.train, r.poses) = (None, vec![]);
+            // Another end of the city, perhaps with another sort of track.
+            r.sort = match solved.sort(s.piece) { Sort::Road => r.sort, sort => sort };
+        }
+        r.stock = s;
+        r.told = None;
+        if let Some(t) = &r.train && !nets.get(&t.piece()).is_some_and(|n| taken.insert(*n)) {
+            r.train = None;
+            news = Some("Two trains cannot be on the same track, so one of them waits until it has its own again.");
+        }
+    }
+    for i in 0..yard.runs.len() {
+        let r = &yard.runs[i];
+        if r.train.is_some() {
+            continue;
+        }
+        // Near where it was, or where the city says.
+        let near = r.poses.first().map(|p| p.at);
+        let mut ids: Vec<(f64, u32)> = solved.pieces.iter().filter(|p| p.fields.sort() == r.sort).map(|p| (near.map_or(0.0, |n| n.distance(p.at)), p.id)).collect();
+        ids.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let first = near.is_none().then_some(r.stock.piece).filter(|p| solved.sort(*p) == r.sort);
+        let mut train = None;
+        for id in first.into_iter().chain(ids.into_iter().map(|i| i.1)) {
+            let Some(net) = nets.get(&id).filter(|n| !taken.contains(*n)) else { continue };
+            if let Ok(t) = yard.make(town, id, r.stock.cars) {
+                taken.insert(*net);
+                train = Some(t);
+                break;
+            }
+        }
+        news = news.or(match (&train, near) {
+            (None, Some(_)) => Some("The track under the train is gone. It comes back when there is room."),
+            (Some(_), Some(_)) => Some("The track under the train is gone, so the train moved."),
+            _ => None,
+        });
+        let r = &mut yard.runs[i];
+        if train.is_none() {
+            r.poses.clear();
+        }
+        r.train = train;
+    }
+    for r in &mut yard.runs {
+        if let Some(t) = &mut r.train {
+            t.cruise = r.stock.speed;
+            let f = &solved.piece(t.piece()).map_or_else(|| city.track().fields.clone(), |p| p.fields.clone());
+            (r.vehicle, r.up) = (city.track().vehicle_on(f), size::running(f));
+        }
+    }
+    gone.into_iter().for_each(|e| commands.entity(e).despawn());
+    if let Some(n) = news {
+        town.say(real, n, false);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, paint: Res<Paint>, streets: Res<crate::streets::Streets>, mut meshes: ResMut<Assets<Mesh>>, lamp: Option<Single<(&mut SpotLight, &mut Transform)>>, mut places: Query<&mut Transform, Without<SpotLight>>) {
-    let news = yard.revision != town.city.laid();
-    let stays = catch_up(&mut yard, &town);
-    let want = town.city.train();
-    if news {
-        // The train of the city, as far as it is not on the track yet.
-        let stock = yard.stock;
-        let same = |s: &Stock| stock.is_some_and(|o| (o.piece, o.cars) == (s.piece, s.cars));
-        let keep = stays && yard.train.is_some() && want.as_ref().is_some_and(same);
-        if !keep {
-            let had = yard.train.take();
-            let near = yard.poses.first().map(|p| p.at).filter(|_| want.as_ref().is_some_and(same));
-            if let Some(s) = want {
-                let solved = town.city.solved();
-                let mut ids: Vec<(f64, u32)> = solved.pieces.iter().map(|p| (near.map_or(0.0, |n| n.distance(p.at)), p.id)).collect();
-                ids.sort_by(|a, b| a.0.total_cmp(&b.0));
-                let first = near.is_none().then_some(s.piece);
-                yard.train = first.into_iter().chain(ids.into_iter().map(|i| i.1)).find_map(|id| yard.make(&town, id, s.cars).ok());
-                if let (Some(t), Some(h)) = (&mut yard.train, &had) {
-                    t.running = h.running;
-                }
-                match &yard.train {
-                    None if had.is_some() => town.say(&real, "The track under the train is gone. It comes back when there is room.", false),
-                    Some(_) if near.is_some() => town.say(&real, "The track under the train is gone, so the train moved.", false),
-                    _ => {}
-                }
+pub fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, mut view: ResMut<View>, paint: Res<Paint>, streets: Res<crate::streets::Streets>, mut meshes: ResMut<Assets<Mesh>>, glow: Res<sky::Glow>, mut places: Query<&mut Transform>) {
+    if catch_up(&mut yard, &town) {
+        settle(&mut yard, &mut town, &mut commands, &real);
+    }
+    let used = streets.used();
+    let Yard { rails, runs, .. } = &mut *yard;
+    for r in runs.iter_mut() {
+        if let Some(t) = &mut r.train {
+            t.hold(rails, &used);
+            // After a long pause, it does not try to catch up.
+            t.step(rails, time.delta_secs_f64().min(0.05));
+            r.poses = t.poses(rails);
+            if let Some(lost) = t.coast.as_mut().and_then(|c| c.lost.take()) && r.told != Some(lost) {
+                r.told = Some(lost);
+                let text = why(&town, lost);
+                town.say(&real, text, true);
             }
         }
-        yard.stock = want;
-        if let (Some(t), Some(s)) = (&mut yard.train, want) {
-            t.cruise = s.speed;
+        let n = if r.train.is_some() { r.poses.len() } else { 0 };
+        if r.shown.len() != n {
+            r.shown.drain(..).for_each(|e| commands.entity(e).despawn());
+            for (i, p) in r.poses.iter().take(n).enumerate() {
+                let mut toy = match (r.sort, i) {
+                    (Sort::Coaster, _) => wagon(&r.vehicle, r.up, i, r.id),
+                    (_, 0) => engine(&r.vehicle, r.up),
+                    _ => coach(&r.vehicle, r.up, i),
+                };
+                let lit = toy.glow().map(|g| meshes.add(g));
+                let new = commands.spawn((Mesh3d(meshes.add(toy.mesh())), MeshMaterial3d(paint.0.clone()), place(p))).id();
+                if let Some(g) = lit {
+                    sky::shine(&mut commands, &glow, new, g);
+                }
+                r.shown.push(new);
+            }
+            continue;
+        }
+        for (e, p) in r.shown.iter().zip(r.poses.iter()) {
+            if let Ok(mut t) = places.get_mut(*e) {
+                *t = place(p);
+            }
         }
     }
-    let Yard { rails, train, poses, shown, .. } = &mut *yard;
-    poses.clear();
-    if let Some(t) = train {
-        t.hold(rails, &streets.used());
-        // After a long pause, it does not try to catch up.
-        t.step(rails, time.delta_secs_f64().min(0.05));
-        *poses = t.poses(rails);
-    } else if matches!(*view, View::Seat { .. }) {
+    if matches!(*view, View::Seat { .. }) && yard.run().is_none() {
         *view = View::Sky;
-    }
-    // Lamps for tunnels, in front of the engine.
-    let dark = poses.first().filter(|p| {
-        let at = world::to_world(p.at);
-        town.city.ground().height(at.x, at.z) > at.y + 3.0
-    });
-    if let Some(lamp) = lamp {
-        let (mut l, mut t) = lamp.into_inner();
-        l.intensity = if dark.is_some() { 6.0e6 } else { 0.0 };
-        if let Some(p) = dark {
-            let at = place(p);
-            *t = Transform::from_translation(at.translation + at.rotation * Vec3::new(3.6, 2.4, 0.0)).with_rotation(at.rotation * Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2));
-        }
-    }
-    if shown.len() != poses.len() {
-        shown.drain(..).for_each(|e| commands.entity(e).despawn());
-        let t = town.city.track();
-        for (i, p) in poses.iter().enumerate() {
-            let mesh = if i == 0 { engine(&t.vehicle, size::running(&t.fields)) } else { coach(&t.vehicle, size::running(&t.fields), i) };
-            shown.push(commands.spawn((Mesh3d(meshes.add(mesh)), MeshMaterial3d(paint.0.clone()), place(p))).id());
-        }
-        return;
-    }
-    for (e, p) in shown.iter().zip(poses.iter()) {
-        if let Ok(mut t) = places.get_mut(*e) {
-            *t = place(p);
-        }
     }
 }
 
-/// The vehicle that a ray hits first, and how far away.
-pub fn hit(yard: &Yard, ray: Ray3d, town: &Town) -> Option<(usize, f32)> {
-    let v = town.city.track().vehicle;
-    let up = size::running(&town.city.track().fields);
-    let hits = yard.poses.iter().enumerate().filter_map(|(i, p)| Some((i, meets(p, DVec3::new(v.length, v.width, v.height), up, ray)?)));
-    hits.min_by(|a, b| a.1.total_cmp(&b.1))
+/// Small clouds from the chimneys of engines.
+#[derive(Resource)]
+struct Steam {
+    clouds: Vec<Entity>,
+    next: usize,
+    /// How far each engine went since its last cloud, in metres.
+    since: f32,
+}
+
+/// A cloud, and how old it is in seconds.
+#[derive(Component)]
+struct Cloud(f32);
+
+const CLOUDS: usize = 36;
+/// How long one is seen.
+const FADES: f32 = 2.2;
+
+fn steamer(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let ball = meshes.add(Sphere::new(1.0).mesh().ico(2).unwrap());
+    let look = materials.add(StandardMaterial { base_color: Color::srgba(0.97, 0.97, 0.98, 0.5), alpha_mode: AlphaMode::Blend, perceptual_roughness: 1.0, reflectance: 0.0, ..default() });
+    let clouds = (0..CLOUDS).map(|_| commands.spawn((Cloud(FADES), Mesh3d(ball.clone()), MeshMaterial3d(look.clone()), Visibility::Hidden, bevy::light::NotShadowCaster)).id()).collect();
+    commands.insert_resource(Steam { clouds, next: 0, since: 0.0 });
+}
+
+fn steam(time: Res<Time>, yard: Res<Yard>, mut steam: ResMut<Steam>, mut clouds: Query<(&mut Cloud, &mut Transform, &mut Visibility)>) {
+    let dt = time.delta_secs().min(0.05);
+    steam.since += dt;
+    if steam.since > 0.16 {
+        steam.since = 0.0;
+        for (r, _) in yard.trains().filter(|(r, t)| r.sort == Sort::Rails && t.speed() > 10.0) {
+            let (Some(p), Steam { clouds: all, next, .. }) = (r.poses.first(), &mut *steam) else { continue };
+            *next = (*next + 1) % all.len();
+            if let Ok((mut c, mut t, mut v)) = clouds.get_mut(all[*next]) {
+                // Out of the top of the chimney.
+                let up = DVec3::new(r.vehicle.length / 2.0 - 6.0, 0.0, r.up + 32.0);
+                (c.0, *v) = (0.0, Visibility::Visible);
+                *t = Transform::from_translation(place(p).transform_point(world::to_world(up)));
+            }
+        }
+    }
+    for (mut c, mut t, mut v) in &mut clouds {
+        if c.0 >= FADES {
+            continue;
+        }
+        c.0 += dt;
+        if c.0 >= FADES {
+            *v = Visibility::Hidden;
+            continue;
+        }
+        let k = c.0 / FADES;
+        t.translation += Vec3::new(0.5, 2.6 * (1.0 - k * 0.6), 0.2) * dt;
+        // They grow, and are gone in the end.
+        t.scale = Vec3::splat((0.22 + 0.75 * k) * (1.0 - k.powi(3)));
+    }
+}
+
+/// What happened to a roller coaster, and what to do about it.
+fn why(town: &Town, lost: Lost) -> String {
+    let name = |id: u32| town.city.track().piece(id).map_or("the track".into(), |p| town.city.track().name(p));
+    match lost {
+        Lost::End(id) => format!("The track ends after \"{}\", so the train begins again. Close gap joins the ends.", name(id)),
+        Lost::Slow(id) => format!("The train got stuck on \"{}\", so it begins again. A higher chain lift, or a launch, makes it faster.", name(id)),
+        Lost::Still => "Nothing moves this train. A roller coaster needs a station, and then a chain lift or a launch.".into(),
+    }
+}
+
+/// The train and its vehicle that a ray hits first, and how far away.
+pub fn hit(yard: &Yard, ray: Ray3d) -> Option<(u32, usize, f32)> {
+    let hits = yard.trains().flat_map(|(r, _)| r.poses.iter().enumerate().filter_map(move |(i, p)| Some((r.id, i, meets(p, DVec3::new(r.vehicle.length, r.vehicle.width, r.vehicle.height), r.up, ray)?))));
+    hits.min_by(|a, b| a.2.total_cmp(&b.2))
 }
 
 /// How far away a ray meets a box of this size, so high over a place.
@@ -236,7 +471,7 @@ fn body(v: &Vehicle, r: f64, x: [f64; 2], color: Color, roof: Color) -> Toy {
     t
 }
 
-fn engine(v: &Vehicle, r: f64) -> Mesh {
+fn engine(v: &Vehicle, r: f64) -> Toy {
     let (l, w) = (v.length / 2.0, v.width / 2.0);
     let mut t = body(v, r, [-l, -8.0], RED, DARK);
     let mid = |x: f64| DVec3::new(x, 0.0, r + 15.0);
@@ -252,10 +487,13 @@ fn engine(v: &Vehicle, r: f64) -> Mesh {
     t.rod(up(8.0, 21.0), up(8.0, 25.0), 3.0, GOLD);
     t.rod(mid(l - 1.0) + DVec3::Z * 3.0, mid(l + 0.8) + DVec3::Z * 3.0, 2.2, CREAM);
     t.block([l - 1.0, l + 1.0], [-w + 1.0, w - 1.0], [r + 4.0, r + 7.5], RED);
-    t.mesh()
+    for y in [-w + 1.5, w - 4.0] {
+        t.lamp([l + 0.8, l + 1.4], [y, y + 2.5], [r + 4.4, r + 7.0], CREAM, CREAM);
+    }
+    t
 }
 
-fn coach(v: &Vehicle, r: f64, i: usize) -> Mesh {
+fn coach(v: &Vehicle, r: f64, i: usize) -> Toy {
     let l = v.length / 2.0;
     let color = [Color::srgb(0.16, 0.42, 0.74), Color::srgb(0.2, 0.58, 0.36), Color::srgb(0.95, 0.62, 0.14)][(i - 1) % 3];
     let mut t = body(v, r, [-l, l], color, CREAM);
@@ -263,21 +501,70 @@ fn coach(v: &Vehicle, r: f64, i: usize) -> Mesh {
     for x in [-l, l - 1.2] {
         t.block([x, x + 1.2], [-w, w], [r + 8.5, r + 17.0], color);
     }
+    // A lamp under the roof.
+    let top = r + v.height - 2.0;
+    t.lamp([-6.0, 6.0], [-1.5, 1.5], [top - 1.4, top], CREAM, Color::srgb(1.0, 0.86, 0.55));
     for x in [10.0, -18.0] {
         t.block([x, x + 9.0], [-w + 1.2, w - 1.2], [r + 8.5, r + 12.5], WOOD);
         t.block([x - 1.5, x], [-w + 1.2, w - 1.2], [r + 8.5, r + 18.5], WOOD);
     }
-    t.mesh()
+    t
+}
+
+/// A car of a roller coaster: open, with two rows of seats. The first one has a nose.
+fn wagon(v: &Vehicle, r: f64, i: usize, id: u32) -> Toy {
+    let mut t = Toy::default();
+    let (l, w) = (v.length / 2.0, v.width / 2.0);
+    let color = [RED, Color::srgb(0.16, 0.42, 0.78), Color::srgb(0.95, 0.62, 0.14), Color::srgb(0.5, 0.28, 0.66), Color::srgb(0.12, 0.62, 0.64)][id as usize % 5];
+    for a in [-v.base / 2.0, v.base / 2.0] {
+        for y in [-1.0, 1.0] {
+            // Wheels on the rails, and others under them that hold it in a loop.
+            t.rod(DVec3::new(a, y * 7.0, r + 2.0), DVec3::new(a, y * 9.4, r + 2.0), 2.0, DARK);
+            t.rod(DVec3::new(a, y * 7.4, r - 4.4), DVec3::new(a, y * 8.8, r - 4.4), 1.2, DARK);
+            t.block([a - 1.2, a + 1.2], if y > 0.0 { [9.4, 10.4] } else { [-10.4, -9.4] }, [r - 5.0, r + 5.0], GOLD);
+        }
+    }
+    let (floor, side) = (r + 5.0, r + 11.0);
+    t.block([-l + 1.0, l - 1.0], [-w, w], [r + 3.0, floor], DARK);
+    for y in [[-w, -w + 1.4], [w - 1.4, w]] {
+        t.block([-l + 1.0, l - 1.0], y, [floor, side], color);
+        t.block([-l + 1.0, l - 1.0], y, [side, side + 0.8], GOLD);
+    }
+    t.block([-l + 1.0, -l + 2.4], [-w, w], [floor, side + 1.0], color);
+    let nose = l - 1.0;
+    if i == 0 {
+        for (k, high) in [(0.0, 7.0), (2.5, 5.6), (5.0, 4.0)] {
+            t.block([nose + k, nose + k + 2.5], [-w + k * 0.6, w - k * 0.6], [r + 3.0, floor + high], color);
+        }
+        for y in [-5.5, 5.5] {
+            t.lamp([nose + 7.4, nose + 7.9], [y - 1.4, y + 1.4], [floor, floor + 2.6], CREAM, CREAM);
+        }
+    }
+    t.block([nose - 1.4, nose], [-w, w], [floor, side + 0.6], color);
+    for x in [0.08, -0.38] {
+        for y in [-5.2, 5.2] {
+            let x = x * v.length;
+            t.block([x, x + 7.0], [y - 4.0, y + 4.0], [floor, floor + 3.4], DARK);
+            t.block([x - 1.6, x], [y - 4.0, y + 4.0], [floor, floor + 13.5], DARK);
+            t.block([x - 1.7, x + 0.3], [y - 2.2, y + 2.2], [floor + 13.5, floor + 16.5], color);
+        }
+        // The bar over the knees.
+        let bar = x * v.length + 6.0;
+        t.rod(DVec3::new(bar, -w + 1.0, side + 0.6), DVec3::new(bar, w - 1.0, side + 0.6), 0.6, GOLD);
+    }
+    t.block([-l - 3.0, l + 1.0], [-0.9, 0.9], [r + 3.2, r + 4.6], DARK);
+    t
 }
 
 /// Where somebody in a seat looks from, and the vehicle's own directions.
-pub fn seat(yard: &Yard, town: &Town, car: usize, seat: usize) -> Option<Transform> {
-    let p = place(yard.poses.get(car)?);
-    let all = seats(car, town);
+pub fn seat(yard: &Yard, car: usize, seat: usize) -> Option<Transform> {
+    let r = yard.run()?;
+    let p = place(r.poses.get(car)?);
+    let all = seats(r, car);
     Some(Transform { translation: p.transform_point(world::to_world(all[seat % all.len()])), ..p })
 }
 
 /// Where the train is, for the camera to look at.
 pub fn middle(yard: &Yard) -> Option<Vec3> {
-    yard.poses.first().map(|p| world::to_world(p.at))
+    yard.run()?.poses.first().map(|p| world::to_world(p.at))
 }

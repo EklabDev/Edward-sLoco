@@ -11,7 +11,7 @@ use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use track::{Attach, End, Fields, Go, Kind, Len, Note, Own, Piece, Port, Post, Solid, Solved, System, Track, between};
+use track::{Attach, End, Fields, Go, Kind, Len, Note, Own, Piece, Port, Post, Solid, Solved, Sort, System, Track, between};
 use track::cross::Level;
 use track::skin::{Bore, Span};
 
@@ -52,7 +52,8 @@ pub enum Put {
     Join { mine: End, to: End },
 }
 
-/// The train: where it starts, its vehicles, and its speed in millimetres per second.
+/// A train: where it starts, its vehicles, and its speed in millimetres per
+/// second. Those of roller coasters are as fast as they roll.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stock {
     pub piece: u32,
@@ -72,7 +73,9 @@ pub enum Command {
     Move(BTreeSet<u32>, Put),
     /// Sets a junction to one of its ways.
     Switch(u32, usize),
-    Train(Option<Stock>),
+    /// Puts a train on the track, changes it, or takes it away. A number that
+    /// is not there yet is a new one.
+    Train(u32, Option<Stock>),
     /// How many cars there should be on the roads.
     Cars(u32),
     /// A touch of a brush on the land.
@@ -88,7 +91,9 @@ pub enum Command {
 pub(crate) struct State {
     pub track: Track,
     pub switches: BTreeMap<u32, usize>,
-    pub train: Option<Stock>,
+    /// By their numbers. At most one runs on each network.
+    #[serde(default)]
+    pub trains: BTreeMap<u32, Stock>,
     #[serde(default = "some_cars")]
     pub cars: u32,
     /// Buildings, trees and the like. These two are saved in their own way.
@@ -123,7 +128,7 @@ struct Step {
     pieces: Vec<Change<Piece>>,
     things: Vec<Change<Thing>>,
     switches: Option<[BTreeMap<u32, usize>; 2]>,
-    train: Option<[Option<Stock>; 2]>,
+    trains: Option<[BTreeMap<u32, Stock>; 2]>,
     cars: Option<[u32; 2]>,
     /// Chunks of land by their place, and the water.
     land: BTreeMap<usize, [Option<Arc<Chunk>>; 2]>,
@@ -131,6 +136,9 @@ struct Step {
     /// Steps of the same stroke are undone together.
     stroke: Option<u64>,
 }
+
+/// The hour that a new city begins with.
+pub const NOON: f32 = 13.0;
 
 /// How many steps can be undone.
 const STEPS: usize = 500;
@@ -154,6 +162,8 @@ pub struct City {
     ground: Ground,
     /// Goes up with every change.
     revision: u64,
+    /// The time of day, from 0 to 24. No change of the city, and never undone.
+    pub hour: f32,
     /// Goes up with every change that is not only of the land.
     laid: u64,
     /// Goes up when buildings and trees change.
@@ -167,14 +177,14 @@ impl City {
         let mut track = Track::new(System::Model);
         // Colours of the game: bed, steel and wood.
         track.fields.colors = [0, 1, 2];
-        Self::from_state(map, State { track, switches: BTreeMap::new(), train: None, cars: some_cars(), things: Arc::default(), land: Some(Land::new(&map)) })
+        Self::from_state(map, State { track, switches: BTreeMap::new(), trains: BTreeMap::new(), cars: some_cars(), things: Arc::default(), land: Some(Land::new(&map)) })
     }
 
     pub(crate) fn from_state(map: Map, state: State) -> Self {
         let nets = Nets::new(&state.track);
         let ground = Ground::new(state.land(), &state.track, nets.solved());
         let decks = Decks::new(nets.solved());
-        Self { map, state, nets, decks, ground, revision: 0, laid: 0, stood: 0, done: vec![], undone: vec![] }
+        Self { map, state, nets, decks, ground, hour: NOON, revision: 0, laid: 0, stood: 0, done: vec![], undone: vec![] }
     }
     pub(crate) fn state(&self) -> &State {
         &self.state
@@ -193,8 +203,16 @@ impl City {
     pub fn switches(&self) -> &BTreeMap<u32, usize> {
         &self.state.switches
     }
-    pub fn train(&self) -> Option<Stock> {
-        self.state.train
+    pub fn trains(&self) -> &BTreeMap<u32, Stock> {
+        &self.state.trains
+    }
+    /// A number for the next train.
+    pub fn next_train(&self) -> u32 {
+        self.state.trains.keys().next_back().map_or(1, |k| k + 1)
+    }
+    /// Which pieces are connected: the number of a network for each of them.
+    pub fn networks(&self) -> std::collections::HashMap<u32, usize> {
+        self.nets.numbers()
     }
     pub fn cars(&self) -> u32 {
         self.state.cars
@@ -290,13 +308,13 @@ impl City {
             pieces,
             things,
             switches: (state.switches != self.state.switches).then(|| [self.state.switches.clone(), state.switches.clone()]),
-            train: (state.train != self.state.train).then_some([self.state.train, state.train]),
+            trains: (state.trains != self.state.trains).then(|| [self.state.trains.clone(), state.trains.clone()]),
             cars: (state.cars != self.state.cars).then_some([self.state.cars, state.cars]),
             land: differing(self.state.land(), state.land()),
             water: (state.land().water != self.state.land().water).then_some([self.state.land().water, state.land().water]),
             stroke,
         };
-        self.laid += (!step.pieces.is_empty() || step.switches.is_some() || step.train.is_some()) as u64;
+        self.laid += (!step.pieces.is_empty() || step.switches.is_some() || step.trains.is_some()) as u64;
         self.stood += !step.things.is_empty() as u64;
         self.state = state;
         if let Some(n) = nets {
@@ -356,8 +374,8 @@ impl City {
         if let Some(s) = &step.switches {
             self.state.switches = s[on as usize].clone();
         }
-        if let Some(t) = step.train {
-            self.state.train = t[on as usize];
+        if let Some(t) = &step.trains {
+            self.state.trains = t[on as usize].clone();
         }
         if let Some(n) = step.cars {
             self.state.cars = n[on as usize];
@@ -373,7 +391,7 @@ impl City {
             self.decks = Decks::new(self.nets.solved());
         }
         self.settle();
-        self.laid += (!changes.is_empty() || step.switches.is_some() || step.train.is_some()) as u64;
+        self.laid += (!changes.is_empty() || step.switches.is_some() || step.trains.is_some()) as u64;
         self.revision += 1;
     }
 
@@ -420,8 +438,9 @@ impl City {
                 }
                 if way == 0 { s.switches.remove(&id) } else { s.switches.insert(id, way) };
             }
-            Command::Train(Some(t)) if self.solved().is_road(t.piece) => return Err("Trains need rails.".into()),
-            Command::Train(t) => s.train = t,
+            Command::Train(_, Some(t)) if self.solved().is_road(t.piece) => return Err("Trains need rails.".into()),
+            Command::Train(id, Some(t)) => _ = s.trains.insert(id, t),
+            Command::Train(id, None) => _ = s.trains.remove(&id),
             Command::Cars(n) => s.cars = n.min(MOST_CARS),
             Command::Dab(d) => s.land.as_mut().ok_or("There is no land.")?.dab(&d)?,
             Command::Rework(ids, look) => {
@@ -536,6 +555,9 @@ impl City {
             if f.is_road() {
                 track.piece_mut(id)?.own.insert("cars".into(), f.cars.into());
             }
+            if f.is_coaster() {
+                track.piece_mut(id)?.own.insert("coaster".into(), self.track().piece(e.0)?.own.get("coaster")?.clone());
+            }
             // Lanes are counted from the left of the way ahead, which may be the other way there.
             let lane = if s.first(e.1) { s.lanes - 1 - s.lane(e.1) } else { s.lane(e.1) };
             known.insert(e, End(id, lane * 2 + 1));
@@ -591,7 +613,7 @@ impl City {
             let pos = at + track::turn(p.pos, yaw);
             for (to, q) in &ends {
                 let far = pos.truncate().distance(q.pos.truncate());
-                if far < reach && clip.solved.is_road(mine.0) == self.solved().is_road(to.0) && between(p.yaw + yaw + 180.0, q.yaw).abs() < 50.0 && best.is_none_or(|b| far < b.0) {
+                if far < reach && clip.solved.sort(mine.0) == self.solved().sort(to.0) && between(p.yaw + yaw + 180.0, q.yaw).abs() < 50.0 && best.is_none_or(|b| far < b.0) {
                     best = Some((far, Put::Join { mine: *mine, to: *to }));
                 }
             }
@@ -760,7 +782,7 @@ impl City {
         let near = |a: End| {
             let p = s.port(a)?;
             let far = |b: End| s.port(b).map_or(f64::MAX, |q| p.pos.distance(q.pos) + between(p.yaw + 180.0, q.yaw).abs());
-            s.open.iter().copied().filter(|b| b.0 != a.0 && s.is_road(b.0) == s.is_road(a.0)).min_by(|x, y| far(*x).total_cmp(&far(*y))).map(|b| (a, b))
+            s.open.iter().copied().filter(|b| b.0 != a.0 && s.sort(b.0) == s.sort(a.0)).min_by(|x, y| far(*x).total_cmp(&far(*y))).map(|b| (a, b))
         };
         let (a, b) = from.filter(|e| s.open.contains(e)).and_then(near).or_else(|| self.track().nearest_gap(s)).ok_or("There are no two open ends to join.")?;
         self.join(a, b)
@@ -774,6 +796,10 @@ impl City {
         if let Some(way) = self.track().close_with(&own, p, q) {
             let on = |i: usize| if i == 0 { On::End(a) } else { On::Last };
             return Ok(way.kinds.into_iter().enumerate().map(|(i, (kind, more))| Laid::new(kind, own.clone().into_iter().chain(more).collect(), on(i))).collect());
+        }
+        if s.sort(a.0) == Sort::Coaster && let Some(way) = around(p, q, 200.0) {
+            let on = |i: usize| if i == 0 { On::End(a) } else { On::Last };
+            return Ok(way.into_iter().enumerate().map(|(i, (kind, more))| Laid::new(kind, own.clone().into_iter().chain(more).collect(), on(i))).collect());
         }
         Ok(vec![Laid::new(Kind::Link { to: b }, own, On::End(a))])
     }
@@ -789,16 +815,51 @@ impl City {
     }
 }
 
-/// Roads do not go on in rails, nor the other way around.
-fn mixes(track: &Track, p: &Piece) -> Result<(), String> {
-    let to = [p.on.map(|a| a.to), if let Kind::Link { to } = p.kind { Some(to) } else { None }];
-    let other = |e: End| track.piece(e.0).is_some_and(|q| track::is_road(&q.own) != track::is_road(&p.own));
-    if to.into_iter().flatten().any(other) { Err("Roads and rails do not go together. They can cross each other.".into()) } else { Ok(()) }
+/// The shortest way between two level ends with a curve, a straight and another
+/// curve. One that just bends would be far too tight for fast trains.
+fn around(from: Port, to: Port, radius: f64) -> Option<Vec<(Kind, Own)>> {
+    if from.pitch.abs() > 0.01 || to.pitch.abs() > 0.01 {
+        return None;
+    }
+    let dir = |yaw: f64| glam::DVec2::from_angle(yaw.to_radians());
+    let (p, q, end) = (from.pos.truncate(), to.pos.truncate(), to.yaw + 180.0);
+    let mut best: Option<(f64, Vec<(Kind, Own)>)> = None;
+    for (a, b) in [(1.0, 1.0), (1.0, -1.0), (-1.0, 1.0), (-1.0, -1.0)] {
+        // The middles of the two circles, and the straight that touches both.
+        let (c, d) = (p + dir(from.yaw).perp() * a * radius, q + dir(end).perp() * b * radius);
+        let line = d - c;
+        let across = (b - a) * radius;
+        let long = (line.length_squared() - across * across).max(0.0).sqrt();
+        if line.length() < across.abs() + 1.0 {
+            continue;
+        }
+        let yaw = (line.to_angle() - across.atan2(long)).to_degrees();
+        let angles = [(a * (yaw - from.yaw)).rem_euclid(360.0), (b * (end - yaw)).rem_euclid(360.0)].map(|v| if v > 359.99 { 0.0 } else { v });
+        let rise = to.pos.z - from.pos.z;
+        if long < 3.0 || long > 5000.0 || rise.abs() > long * 0.6 || angles.iter().any(|v| *v > 0.01 && *v < 1.0) {
+            continue;
+        }
+        let curve = |side: f64, angle: f64| (angle >= 1.0).then(|| (Kind::Curve { left: side > 0.0, rise: 0.0 }, Own::from_iter([("radius".to_string(), radius.into()), ("angle".to_string(), angle.into())])));
+        let all = [curve(a, angles[0]), Some((Kind::Straight { length: Len::Mm(long), rise }, Own::new())), curve(b, angles[1])];
+        let far = long + radius * (angles[0] + angles[1]).to_radians();
+        if best.as_ref().is_none_or(|b| far < b.0) {
+            best = Some((far, all.into_iter().flatten().collect()));
+        }
+    }
+    best.map(|b| b.1)
 }
 
-/// The fields that make track look the way it does, without its shape.
+/// Roads do not go on in rails, nor either of them in a roller coaster.
+fn mixes(track: &Track, p: &Piece) -> Result<(), String> {
+    let to = [p.on.map(|a| a.to), if let Kind::Link { to } = p.kind { Some(to) } else { None }];
+    let other = |e: End| track.piece(e.0).is_some_and(|q| Sort::of(&q.own) != Sort::of(&p.own));
+    if to.into_iter().flatten().any(other) { Err("Rails, roads and roller coasters do not go on in each other.".into()) } else { Ok(()) }
+}
+
+/// The fields that make track look the way it does, without its shape and
+/// without what it does to trains.
 pub fn looks(own: &Own) -> Own {
-    own.iter().filter(|(k, _)| !matches!(k.as_str(), "radius" | "angle" | "tilt")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    own.iter().filter(|(k, _)| !matches!(k.as_str(), "radius" | "angle" | "tilt" | "drive" | "pace")).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 fn lay(track: &mut Track, solved: &Solved, pieces: Vec<Laid>) -> Result<Vec<u32>, String> {
@@ -873,8 +934,8 @@ impl Step {
         if let Some([a, b]) = next.switches {
             self.switches = Some([self.switches.take().map_or(a, |s| { let [a, _] = s; a }), b]);
         }
-        if let Some([a, b]) = next.train {
-            self.train = Some([self.train.map_or(a, |t| t[0]), b]);
+        if let Some([a, b]) = next.trains {
+            self.trains = Some([self.trains.take().map_or(a, |t| { let [a, _] = t; a }), b]);
         }
         if let Some([a, b]) = next.cars {
             self.cars = Some([self.cars.map_or(a, |t| t[0]), b]);
@@ -1035,7 +1096,7 @@ mod tests {
             afresh(&c);
         }
         assert!(kinds.iter().all(|n| *n > 5), "{kinds:?}");
-        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.train == b.train && a.cars == b.cars && a.things == b.things && a.land == b.land;
+        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.trains == b.trains && a.cars == b.cars && a.things == b.things && a.land == b.land;
         for s in saw.iter().rev().skip(1) {
             assert!(c.undo());
             assert!(same(&c.state, s));
@@ -1254,6 +1315,32 @@ mod tests {
         assert_eq!(c.things().values().filter(|t| c.foot(t) > 5.0).count(), 2);
     }
 
+    /// What the first steps in the game ask for, and what a player may do instead.
+    #[test]
+    fn a_first_roller_coaster_goes_around() {
+        let own = |more: &[(&str, serde_json::Value)]| more.iter().map(|(k, v)| (k.to_string(), v.clone())).chain([("coaster".to_string(), "tube".into())]).collect::<Own>();
+        let line = |n: f64, rise: f64, more: &[(&str, serde_json::Value)]| Laid::new(Kind::Straight { length: Len::Units(n), rise }, own(more), On::Last);
+        let curve = |left: bool, angle: f64| Laid::new(Kind::Curve { left, rise: 0.0 }, own(&[("radius", 200.0.into()), ("angle", angle.into())]), On::Last);
+        for (left, back) in [(true, 0.0), (false, 0.0), (false, 7.0), (true, 12.0)] {
+            let mut c = City::default();
+            let station = Laid::new(Kind::Station { length: Len::Units(3.0), sides: track::Sides::Left, platform: 40.0 }, own(&[]), On::Ground(DVec3::ZERO, 30.0));
+            let mut all = vec![station, line(5.0, 300.0, &[("drive", "lift".into())]), line(4.0, -300.0, &[]), Laid::new(Kind::Loop { radius: 70.0, shift: 50.0 }, own(&[]), On::Last), curve(left, 90.0), curve(left, 90.0)];
+            all.extend((back > 0.0).then(|| line(back, 0.0, &[])));
+            let ids = c.apply(Command::Lay(all)).unwrap();
+            c.apply(Command::Lay(c.close(None).unwrap())).unwrap();
+            assert_eq!(c.solved().open.len(), 0, "{left} {back}");
+            assert_eq!(c.advice(), vec![], "{left} {back}");
+            let rails = sim::Rails::new(c.solved(), c.switches());
+            let v = track::Vehicle::fitting(&c.solved().pieces[0].fields);
+            let mut t = sim::Train::coaster(&rails, ids[0], vec![sim::Car { long: v.length, base: v.base }; 4]).unwrap();
+            for _ in 0..60 * 150 {
+                t.step(&rails, 1.0 / 60.0);
+                assert_eq!(t.coast.as_ref().unwrap().lost, None, "{left} {back}");
+            }
+            assert!(t.coast.as_ref().unwrap().rounds >= 2);
+        }
+    }
+
     #[test]
     fn roads_and_rails_only_cross() {
         let mut c = City::default();
@@ -1261,11 +1348,11 @@ mod tests {
         let new = |kind, on| Laid::new(kind, road(1), on);
         // Neither attached, nor by coming near.
         let l = new(straight(0.0), On::End(End(rail, 1)));
-        assert!(c.preview(std::slice::from_ref(&l)).1.unwrap_err().contains("do not go together"));
+        assert!(c.preview(std::slice::from_ref(&l)).1.unwrap_err().contains("do not go on in each other"));
         assert!(c.apply(Command::Lay(vec![l])).is_err());
         let near = c.apply(Command::Lay(vec![new(straight(0.0), On::Ground(DVec3::X * 640.0, 0.0))])).unwrap()[0];
         assert_eq!((c.solved().joints.len(), c.solved().open.len()), (0, 4));
-        assert!(c.close(None).is_err() && c.apply(Command::Train(Some(Stock { piece: near, cars: 1, speed: 100.0 }))).is_err());
+        assert!(c.close(None).is_err() && c.apply(Command::Train(1, Some(Stock { piece: near, cars: 1, speed: 100.0 }))).is_err());
         let clip = Clip::new(c.copy(&set(&[near])).0, c.track());
         assert!(c.snap(&clip, DVec3::X * 960.0, 0.0, &set(&[near]), 200.0).is_none());
         // A street all around closes like track does, and nothing is wrong with it.

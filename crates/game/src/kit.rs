@@ -35,16 +35,18 @@ pub fn color(i: u8) -> Color {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
     Track,
+    Coaster,
     Roads,
     Junctions,
     Special,
 }
 
 impl Group {
-    pub const ALL: [Self; 4] = [Self::Track, Self::Roads, Self::Junctions, Self::Special];
+    pub const ALL: [Self; 5] = [Self::Track, Self::Coaster, Self::Roads, Self::Junctions, Self::Special];
     pub fn name(self) -> &'static str {
         match self {
             Self::Track => "Track",
+            Self::Coaster => "Roller coaster",
             Self::Roads => "Roads",
             Self::Junctions => "Junctions",
             Self::Special => "Stations and more",
@@ -59,7 +61,7 @@ pub struct Item {
     pub name: String,
     pub group: Group,
     pub kind: Kind,
-    /// What makes it a road, if it is one.
+    /// What makes it a road or a roller coaster, if it is one.
     pub own: Own,
     pub lines: Lines,
 }
@@ -136,10 +138,25 @@ impl Kit {
             ("Road bridge", Kind::Bridge { length: Len::Units(8.0), height: 70.0 }),
             ("Road S-curve", Kind::Form { form: Form::Shift, left: true, length: Len::Units(3.0), gap: 160.0, count: 3, stops: false }),
         ].map(|(name, kind)| (name, Group::Roads, kind)));
-        let one = |(name, group, kind): (&str, Group, Kind)| {
+        let ride = |drive: &str| coaster_own().into_iter().chain((!drive.is_empty()).then(|| ("drive".to_string(), drive.into()))).collect::<Own>();
+        let bend = || ride("").into_iter().chain([("radius".to_string(), 200.0.into()), ("angle".to_string(), 90.0.into())]).collect::<Own>();
+        let coaster = [
+            ("Coaster station", Kind::Station { length: Len::Units(3.0), sides: Sides::Left, platform: 40.0 }, ride("")),
+            ("Chain lift", straight(5.0, 300.0), ride("lift")),
+            ("Drop", straight(4.0, -300.0), ride("")),
+            ("Loop", Kind::Loop { radius: 70.0, shift: 50.0 }, ride("")),
+            ("Coaster left", curve(true), bend()),
+            ("Coaster right", curve(false), bend()),
+            ("Coaster track", straight(2.0, 0.0), ride("")),
+            ("Hill", Kind::Bridge { length: Len::Units(6.0), height: 120.0 }, ride("")),
+            ("Climb", straight(4.0, 150.0), ride("")),
+            ("Corkscrew", Kind::Corkscrew { length: Len::Units(4.0), radius: 45.0, left: true }, ride("")),
+            ("Launch", straight(3.0, 0.0), ride("launch")),
+            ("Brakes", straight(2.0, 0.0), ride("brakes")),
+        ];
+        let one = |(name, group, kind, own): (&str, Group, Kind, Own)| {
             let mut t = track.clone_empty();
-            let own = if group == Group::Roads { road_own() } else { Own::new() };
-            let high = matches!(kind, Kind::Straight { .. } | Kind::Bridge { .. });
+            let high = matches!(kind, Kind::Straight { .. } | Kind::Bridge { .. } | Kind::Loop { .. });
             t.pieces.push(Piece { id: 1, kind: kind.clone(), on: None, at: DVec3::ZERO, yaw: 0.0, own: own.clone() });
             Item { name: name.into(), group, kind, own, lines: lines(&t.solve(), high) }
         };
@@ -157,7 +174,9 @@ impl Kit {
         }
         let mut stands: Vec<Stand> = homes.into_iter().map(|d| (SHELVES[0], d)).chain(others.into_iter().chain([empty]).map(|d| (SHELVES[1], d))).map(|(s, d)| stand(s, What::House(Arc::new(d)))).collect();
         stands.extend(Prop::ALL.map(|p| stand(SHELVES[if p.of_street() || p == Prop::Fountain { 3 } else { 2 }], What::Prop(p))));
-        Self { items: items.into_iter().map(one).collect(), stands, prints: vec![] }
+        let items = items.into_iter().map(|(n, g, k)| (n, g, k, if g == Group::Roads { road_own() } else { Own::new() }));
+        let coaster = coaster.into_iter().map(|(n, k, o)| (n, Group::Coaster, k, o));
+        Self { items: items.chain(coaster).map(one).collect(), stands, prints: vec![] }
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
@@ -177,6 +196,11 @@ impl Kit {
 /// The fields of a usual road.
 pub fn road_own() -> Own {
     Own::from_iter([("cars".to_string(), 1.into())])
+}
+
+/// The fields of a usual roller coaster.
+pub fn coaster_own() -> Own {
+    Own::from_iter([("coaster".to_string(), "tube".into())])
 }
 
 /// Makes a road junction as large as its roads need.
@@ -262,7 +286,8 @@ fn lines(solved: &Solved, side: bool) -> Lines {
 
 fn drawn(solved: &Solved, side: bool) -> Vec<Vec<[f64; 2]>> {
     let mut out: Vec<Vec<[f64; 2]>> = vec![];
-    let see = |p: DVec3| if side { [p.x, -p.z * 4.0] } else { [p.x, -p.y] };
+    let steep = if solved.pieces.iter().any(|p| p.fields.is_coaster()) { 1.0 } else { 4.0 };
+    let see = |p: DVec3| if side { [p.x, -p.z * steep] } else { [p.x, -p.y] };
     for p in &solved.pieces {
         for r in p.routes.iter().filter(|r| r.spots.len() > 1) {
             let l = r.length();
@@ -311,7 +336,7 @@ mod tests {
             assert!(!i.lines.is_empty() && i.lines.iter().flatten().flatten().all(|v| v.abs() <= 1.0001), "{}", i.name);
             // Slopes go down from somewhere.
             let mut c = City::default();
-            let high = DVec3::Z * if i.name == "Slope down" || i.name == "Road down" { 100.0 } else { 0.0 };
+            let high = DVec3::Z * if i.name == "Slope down" || i.name == "Road down" || i.name == "Drop" { 400.0 } else { 0.0 };
             c.apply(Command::Lay(vec![Laid::new(i.kind.clone(), i.own.clone(), On::Ground(high, 0.0))])).unwrap_or_else(|e| panic!("{}: {e}", i.name));
             // A road stays one that can be laid with more lanes and a wide pavement.
             if track::is_road(&i.own) {

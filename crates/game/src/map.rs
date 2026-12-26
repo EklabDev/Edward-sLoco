@@ -24,9 +24,7 @@ const FAR: [(f32, usize); 4] = [(0.0, 1), (260.0, 2), (520.0, 4), (1100.0, 8)];
 const FAR_TRACK: [(f32, usize); 2] = [(0.0, 1), (650.0, 2)];
 
 pub fn plugin(app: &mut App) {
-    app.insert_resource(ClearColor(Color::srgb(0.66, 0.82, 0.93)))
-        .insert_resource(GlobalAmbientLight { brightness: 350.0, ..default() })
-        .init_resource::<Shown>()
+    app.init_resource::<Shown>()
         .add_systems(Startup, setup)
         .add_systems(Update, land.in_set(Step::Move));
 }

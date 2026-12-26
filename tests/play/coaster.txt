@@ -1,0 +1,65 @@
+# A roller coaster with a loop, as the first steps ask for it. It is ridden,
+# and there is a train on ordinary rails at the same time.
+wait 1
+on Lay an example circuit
+click
+wait 0.5
+key KeyT
+wait 1
+expect cars 3
+expect trains 1
+on Coaster station
+click
+over 0 -70
+click
+wait 0.3
+on Chain lift
+click
+key Enter
+on Drop
+click
+key Enter
+on Loop
+click
+key Enter
+on Coaster right
+click
+key Enter
+key Enter
+wait 0.3
+expect pieces 24
+on Close gap
+click
+wait 0.5
+expect open 0
+shot target/play/11-coaster.png
+key KeyT
+wait 1
+expect trains 2
+expect cars 4
+wait 16
+expect moving
+key KeyF
+wait 0.5
+expect riding
+shot target/play/12-coaster-ride.png
+wait 38
+expect rounds 1
+expect lost 0
+key KeyV
+key Escape
+wait 0.5
+expect sky
+on Next train
+click
+wait 0.3
+expect cars 3
+on Next train
+click
+wait 0.3
+key KeyT
+wait 0.5
+expect trains 1
+cmd KeyZ
+wait 0.5
+expect trains 2

@@ -8,7 +8,7 @@ shot target/play/hill-1.png
 expect pieces 18
 expect open 0
 key KeyT
-wait 4
+wait 6.5
 at 640 450
 scroll 6
 wait 1

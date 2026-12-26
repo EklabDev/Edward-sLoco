@@ -9,6 +9,9 @@ mod map;
 mod play;
 mod rails;
 mod site;
+mod sky;
+mod sound;
+mod steps;
 mod streets;
 mod toy;
 mod train;
@@ -64,8 +67,19 @@ pub enum Ask {
     Duplicate,
     Undo,
     Redo,
-    /// A train with so many vehicles, or none.
+    /// So many vehicles for the train of now, or none.
     Train(usize),
+    /// A train for the track that the player works on.
+    NewTrain,
+    NextTrain,
+    /// The time of day, from 0 to 24, and whether it goes on by itself.
+    Hour(f32),
+    Clock,
+    /// How loud everything is, from 0 to 1, and no sound at all or some again.
+    Volume(f32),
+    Mute,
+    /// Shows the first steps, or puts them away for good.
+    Steps(bool),
     /// Its speed, in millimetres of track per second.
     Speed(f64),
     Go,
@@ -206,12 +220,13 @@ fn main() -> AppExit {
         .init_resource::<Town>()
         .init_resource::<Pointer>()
         .add_message::<Ask>()
+        .add_message::<sound::Done>()
         .configure_sets(Update, (Step::Input, Step::Change, Step::Move, Step::Look).chain())
         .add_systems(Update, point.before(Step::Input))
         .add_systems(Last, (close, leave).chain())
         .init_resource::<files::Folder>()
         .init_resource::<kit::Kit>()
-        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, camera::plugin, lay::plugin, ui::plugin));
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (steps::plugin, ui::plugin)));
     if let Some(s) = script {
         app.add_plugins(play::Play(s));
     }

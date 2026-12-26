@@ -62,9 +62,23 @@ pub struct Toy {
     normals: Vec<Vec3>,
     colors: Vec<[f32; 4]>,
     tris: Vec<u32>,
+    /// What shines at night.
+    glow: Option<Box<Toy>>,
 }
 
 impl Toy {
+    /// A box that shines at night, in this light.
+    pub fn lamp(&mut self, x: [f64; 2], y: [f64; 2], z: [f64; 2], color: Color, light: Color) -> &mut Self {
+        const BY: f64 = 0.12;
+        let more = |v: [f64; 2]| [v[0] - BY, v[1] + BY];
+        self.glow.get_or_insert_default().block(more(x), more(y), more(z), light);
+        self.block(x, y, z, color)
+    }
+    /// The mesh of what shines.
+    pub fn glow(&mut self) -> Option<Mesh> {
+        self.glow.take().map(|g| g.mesh())
+    }
+
     fn face(&mut self, corners: &[DVec3], normal: impl Fn(usize) -> DVec3, color: Color) {
         let k = self.at.len() as u32;
         for (i, p) in corners.iter().enumerate() {

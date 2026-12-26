@@ -47,7 +47,8 @@ impl Level {
 pub fn levels(solved: &Solved) -> (Vec<Level>, Vec<Note>) {
     let (mut out, mut notes): (Vec<Level>, Vec<Note>) = (vec![], vec![]);
     let around = |p: &Solid| p.routes.iter().flat_map(|r| &r.spots).fold((DVec3::MAX, DVec3::MIN), |(a, b), s| (a.min(s.p), b.max(s.p)));
-    let (roads, rails): (Vec<_>, Vec<_>) = solved.pieces.iter().partition(|p| p.fields.is_road());
+    // The train of a roller coaster cannot stop for cars, nor cars see it.
+    let (roads, rails): (Vec<_>, Vec<_>) = solved.pieces.iter().filter(|p| !p.fields.is_coaster()).partition(|p| p.fields.is_road());
     if roads.is_empty() || rails.is_empty() {
         return (out, notes);
     }

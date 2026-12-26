@@ -161,7 +161,7 @@ impl Line {
             let long = r.length();
             let n = (long * SCALE / STEP).ceil().max(1.0) as usize;
             let at = |i: f64| r.spot(long * i / n as f64);
-            let modes: Vec<Mode> = (0..=n).map(|i| mode(&at(i as f64), wish, room, land)).collect();
+            let modes: Vec<Mode> = (0..=n).map(|i| mode(&at(i as f64), wish, piece.fields.is_coaster(), room, land)).collect();
             let gate = |s: &Spot, on: f32| Gate { at: to_world(s.p), into: flat(to_world(s.t)).normalize_or(Vec2::X) * on, half: room };
             let closed = piece.ports.is_empty();
             let mut from = 0.0;
@@ -201,7 +201,7 @@ impl Line {
 
 /// What happens at a place follows from the place alone, so that two pieces
 /// agree where they meet.
-fn mode(s: &Spot, wish: Wish, room: f32, land: &Land) -> Mode {
+fn mode(s: &Spot, wish: Wish, coaster: bool, room: f32, land: &Land) -> Mode {
     if s.u.z < 0.5 || s.t.z.abs() > 0.75 {
         return Mode::Free;
     }
@@ -211,6 +211,10 @@ fn mode(s: &Spot, wish: Wish, room: f32, land: &Land) -> Mode {
     let here = height(flat(p));
     let over = p.y - here;
     let water = here < land.water() - 0.3 && p.y > land.water() - 0.5;
+    // Roller coasters stand on their own legs, and only go through hills.
+    if coaster && over > 0.4 {
+        return Mode::Free;
+    }
     let bridge = match wish {
         Wish::Usual => over > if water { 0.3 } else { BANK },
         Wish::Shape => over > 30.0,
@@ -424,7 +428,7 @@ impl Ground {
                 let route = &l.piece.routes[r.route];
                 let spots = || route.part(r.from, r.to);
                 if r.mode == Mode::Bridge && r.to - r.from > 12.0 {
-                    spans.push(Span { spots: spots(), half: f.half(), height: f.height });
+                    spans.push(Span { spots: spots(), half: f.half(), height: f.height, sides: l.piece.routes.len() == 1 });
                 }
                 if r.mode != Mode::Tunnel || r.to - r.from < 1.0 {
                     continue;

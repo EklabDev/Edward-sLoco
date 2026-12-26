@@ -2,6 +2,9 @@
 //! seconds. Knows nothing about graphics.
 
 pub mod cars;
+mod coast;
+
+pub use coast::{Coast, Lost};
 
 use glam::DVec3;
 use std::collections::{BTreeMap, HashMap, VecDeque};
@@ -188,13 +191,15 @@ pub struct Train {
     /// How quickly it gets faster and slower.
     pub pull: f64,
     pub running: bool,
+    /// Rolls by itself, as on a roller coaster.
+    pub coast: Option<Coast>,
 }
 
 impl Train {
     /// Puts a train on a piece, reaching back over the pieces before it.
     pub fn new(rails: &Rails, piece: u32, cars: Vec<Car>) -> Result<Self, String> {
         let leg = rails.leg((piece, 0, 0), true).ok_or("There is no track there.")?;
-        let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, held: f64::INFINITY, cruise: 140.0, pull: 25.0, running: true };
+        let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, held: f64::INFINITY, cruise: 140.0, pull: 25.0, running: true, coast: None };
         t.settle(rails)?;
         Ok(t)
     }
@@ -268,6 +273,9 @@ impl Train {
     }
 
     pub fn step(&mut self, rails: &Rails, dt: f64) {
+        if self.coast.is_some() {
+            return self.roll(rails, dt);
+        }
         if self.waits > 0.0 {
             self.waits -= dt;
             if self.waits <= 0.0 {
@@ -287,7 +295,11 @@ impl Train {
         if self.running && free < 0.5 {
             (self.speed, self.waits) = (0.0, TURN);
         }
-        // Forget the track that is far away.
+        self.forget();
+    }
+
+    /// Forgets the track that is far away.
+    fn forget(&mut self) {
         let tail = self.front - self.long();
         if self.legs.len() > 1 && !self.backwards && tail > self.legs[0].long + 1.0 {
             self.front -= self.legs.pop_front().unwrap().long;
@@ -361,6 +373,10 @@ impl Train {
 
     /// In how many seconds it can be at each of these places, at the earliest.
     pub fn arrives(&self, rails: &Rails, places: &[(u32, usize, f64)]) -> Vec<f64> {
+        // Roads go over or under roller coasters.
+        if self.coast.is_some() {
+            return vec![f64::INFINITY; places.len()];
+        }
         const SOON: f64 = 40.0;
         let fast = self.cruise.max(self.speed).max(1.0);
         let goes = self.running || self.speed > 0.0;

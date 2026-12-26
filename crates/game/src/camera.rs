@@ -8,7 +8,7 @@ use bevy::prelude::*;
 use std::f32::consts::{FRAC_PI_2, PI};
 
 pub fn plugin(app: &mut App) {
-    app.init_resource::<View>().init_resource::<Sky>().add_systems(Startup, setup).add_systems(Update, (ask.in_set(Step::Change), (sky, sit).chain().in_set(Step::Look)));
+    app.init_resource::<View>().init_resource::<Sky>().add_systems(Startup, setup).add_systems(Update, (ask.in_set(Step::Change), (along, sky, sit).chain().in_set(Step::Look)));
 }
 
 #[derive(Resource, Clone, Copy, Debug, Default, PartialEq)]
@@ -83,7 +83,7 @@ fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sk
                 }
                 if let View::Seat { car, seat, yaw, pitch } = &mut *view {
                     *seat += 1;
-                    if *seat >= train::seats(*car, &town).len() {
+                    if *seat >= yard.run().map_or(1, |r| train::seats(r, *car).len()) {
                         (*car, *seat) = ((*car + 1) % yard.cars().max(1), 0);
                     }
                     (*yaw, *pitch) = (0.0, 0.0);
@@ -106,6 +106,20 @@ fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sk
                 }
             }
             _ => {}
+        }
+    }
+}
+
+/// During the first steps, the place where the next piece goes stays in view.
+fn along(steps: Res<crate::steps::Steps>, lay: Res<crate::lay::Lay>, town: Res<Town>, mut sky: ResMut<Sky>, mut last: Local<Option<track::End>>) {
+    if !steps.on || lay.end == *last {
+        return;
+    }
+    *last = lay.end;
+    if let Some(p) = lay.end.and_then(|e| town.city.solved().port(e)) {
+        let to = world::to_world(p.pos) + crate::toy::direction(p.dir()) * 25.0;
+        if to.distance(sky.aim.focus) > sky.aim.far * 0.18 {
+            sky.aim.focus = to;
         }
     }
 }
@@ -168,7 +182,7 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     *camera.1 = place;
 }
 
-fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, town: Res<Town>, pointer: Res<Pointer>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+pub fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, pointer: Res<Pointer>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
     let (View::Seat { mut yaw, mut pitch, .. } | View::Auto { mut yaw, mut pitch, .. }) = *view else { return };
     if pointer.at.is_some() && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
         yaw = (yaw + pointer.by.x * 0.005 + PI).rem_euclid(2.0 * PI) - PI;
@@ -184,7 +198,7 @@ fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, town: Res<To
         *view = new;
     }
     let at = match new {
-        View::Seat { car, seat, .. } => train::seat(&yard, &town, car, seat),
+        View::Seat { car, seat, .. } => train::seat(&yard, car, seat),
         View::Auto { id, seat, .. } => streets::seat(&cars, id, seat),
         View::Sky => None,
     };

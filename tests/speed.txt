@@ -58,3 +58,12 @@ over 80 40
 wait 1
 clock Shaping the land
 release
+# At night, with lamps, windows and headlights.
+hour 22
+over 880 0
+scroll 25
+wait 2
+clock
+wait 5
+clock At night in the town
+shot target/play/speed-3-night.png

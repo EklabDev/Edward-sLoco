@@ -57,6 +57,53 @@ pub fn is_road(own: &Own) -> bool {
     own.get("cars").and_then(Value::as_u64).is_some_and(|n| n > 0)
 }
 
+/// Whether fields of a piece make it a roller coaster.
+pub fn is_coaster(own: &Own) -> bool {
+    !is_road(own) && own.contains_key("coaster")
+}
+
+/// What runs on it. Track of one sort never goes on in another one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum Sort {
+    #[default]
+    Rails,
+    Road,
+    Coaster,
+}
+
+impl Sort {
+    pub fn of(own: &Own) -> Self {
+        if is_road(own) { Self::Road } else if is_coaster(own) { Self::Coaster } else { Self::Rails }
+    }
+}
+
+/// What a piece of a roller coaster does to its train.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Drive {
+    /// It rolls by itself.
+    #[default]
+    None,
+    /// A chain pulls it up.
+    Lift,
+    Brakes,
+    /// Pushes it forward, hard.
+    Launch,
+}
+
+impl Drive {
+    /// How fast it likes trains to be if nothing else is asked for, in metres
+    /// of the world per second.
+    pub fn usual(self) -> f64 {
+        match self {
+            Self::None => 0.0,
+            Self::Lift => 6.5,
+            Self::Brakes => 6.0,
+            Self::Launch => 24.0,
+        }
+    }
+}
+
 /// Everything that can be set for the whole track, or for one piece.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -87,6 +134,10 @@ pub struct Fields {
     pub colors: [u8; 3],
     /// Lanes for cars in each direction. None for rails.
     pub cars: u32,
+    /// For roller coasters: what it does to trains, and how fast it likes them
+    /// to be. Zero is the usual speed.
+    pub drive: Drive,
+    pub pace: f64,
 }
 
 impl Default for Fields {
@@ -102,7 +153,13 @@ impl Fields {
             return self.clone();
         }
         // Roads begin with everything that roads have.
-        let base = if is_road(own) { Self::road(own["cars"].as_u64().unwrap_or(1).min(9) as u32) } else { self.clone() };
+        let base = if is_road(own) {
+            Self::road(own["cars"].as_u64().unwrap_or(1).min(9) as u32)
+        } else if let Some(name) = own.get("coaster") {
+            Self::coaster(name.as_str().unwrap_or(""))
+        } else {
+            self.clone()
+        };
         let Ok(Value::Object(mut all)) = serde_json::to_value(base) else { return self.clone() };
         for (k, v) in own.iter().filter(|(k, _)| *k != "tilt") {
             all.insert(k.clone(), v.clone());
@@ -113,6 +170,25 @@ impl Fields {
     /// A road for cars, with a pavement on both sides.
     pub fn road(cars: u32) -> Self {
         Self { cars, width: Self::road_width(cars, PAVEMENT), height: 4.0, rail: 1.4, radius: 180.0, angle: 90.0, colors: [14, 4, 3], ..System::Road.fields() }
+    }
+    /// A roller coaster: "tube", "box" or "wooden".
+    pub fn coaster(name: &str) -> Self {
+        let (system, colors) = match name {
+            "wooden" => (System::WoodenCoaster, [2, 1, 2]),
+            "box" => (System::BoxCoaster, [11, 8, 11]),
+            _ => (System::Coaster, [6, 3, 6]),
+        };
+        Self { radius: 160.0, colors, ..system.fields() }
+    }
+    pub fn sort(&self) -> Sort {
+        if self.is_road() { Sort::Road } else if self.is_coaster() { Sort::Coaster } else { Sort::Rails }
+    }
+    pub fn is_coaster(&self) -> bool {
+        matches!(self.section, Section::Tube | Section::Box | Section::Wooden)
+    }
+    /// How fast it likes trains to be, in metres of the world per second.
+    pub fn pace(&self) -> f64 {
+        if self.pace > 0.0 { self.pace } else { self.drive.usual() }
     }
     pub fn road_width(cars: u32, pavement: f64) -> f64 {
         2.0 * (cars as f64 * LANE + pavement)
@@ -166,6 +242,7 @@ impl Fields {
         range("The banking", self.bank, 0.0, 85.0)?;
         range("The distance between sleepers", self.ties, 0.0, 500.0)?;
         range("The width of a sleeper", self.tie_width, 0.8, 60.0)?;
+        range("The speed", self.pace, 0.0, 60.0)?;
         if self.lanes > 1 && self.spacing < self.width * 0.6 && !matches!(self.section, Section::Grooved | Section::Road | Section::Flat | Section::Marble) {
             return Err("The lanes are too close together for this width.".into());
         }
@@ -242,6 +319,8 @@ impl System {
             ballast: false,
             colors: [3, 0, 3],
             cars: 0,
+            drive: Drive::None,
+            pace: 0.0,
         };
         let coaster = Fields {
             section: Section::Tube,
@@ -755,6 +834,17 @@ impl Track {
         let f = self.fields_of(p);
         let turn = |left: bool| if left { "left" } else { "right" };
         let up = |rise: f64| if rise == 0.0 { String::new() } else { format!(", {} {} mm", if rise > 0.0 { "up" } else { "down" }, tidy(rise.abs())) };
+        let hill = |rise: f64| if rise == 0.0 { String::new() } else { format!(", {} {:.0} m", if rise > 0.0 { "up" } else { "down" }, rise.abs() * 0.087) };
+        match (f.drive, &p.kind) {
+            (Drive::Lift, Kind::Straight { rise, .. }) => return format!("Chain lift{}", hill(*rise)),
+            (Drive::Lift, _) => return "Chain lift".into(),
+            (Drive::Brakes, _) => return "Brakes".into(),
+            (Drive::Launch, _) => return "Launch".into(),
+            (_, Kind::Straight { rise, .. }) if f.is_coaster() => return format!("Coaster track{}", hill(*rise)),
+            (_, Kind::Bridge { height, .. }) if f.is_coaster() => return format!("Hill, {:.0} m high", height * 0.087),
+            (_, Kind::Station { .. }) if f.is_coaster() => return "Coaster station".into(),
+            _ => {}
+        }
         match &p.kind {
             Kind::Meet { arms, .. } => if *arms == 3 { "T-junction".into() } else { "Crossroads".into() },
             Kind::Straight { length, rise } if f.is_road() => format!("Road {}{}", length.name(), up(*rise)),
@@ -927,7 +1017,10 @@ impl Solved {
         self.pieces.get(place(&self.pieces, id, |p| p.id)?).map(|p| &**p)
     }
     pub fn is_road(&self, id: u32) -> bool {
-        self.piece(id).is_some_and(|p| p.fields.is_road())
+        self.sort(id) == Sort::Road
+    }
+    pub fn sort(&self, id: u32) -> Sort {
+        self.piece(id).map_or(Sort::Rails, |p| p.fields.sort())
     }
     pub fn port(&self, e: End) -> Option<Port> {
         self.piece(e.0)?.ports.get(e.1).copied()
@@ -1551,6 +1644,11 @@ impl Track {
         self.local(p, &self.fields_of(p), None).ports.len()
     }
 
+    /// What runs on track with these fields.
+    pub fn vehicle_on(&self, f: &Fields) -> Vehicle {
+        if f.is_coaster() && !self.fields.is_coaster() { Vehicle::fitting(f) } else { self.vehicle }
+    }
+
     /// How far a piece likes to lean between its ends, to the left of its way.
     fn natural(&self, p: &Piece, f: &Fields) -> f64 {
         let full = if f.auto_bank { f.bank } else { 0.0 };
@@ -1560,7 +1658,7 @@ impl Track {
                 let usual = self.fields.radius;
                 let long = if let Kind::Helix { turns, .. } = p.kind { turns * 360.0 } else { f.angle }.to_radians() * f.radius;
                 // No quicker than a stiff car can follow.
-                let twist = 2.0 * (size::rim_room(f) / size::top(f).max(2.0)).min(1.0).asin().to_degrees() / self.vehicle.base.max(1.0);
+                let twist = 2.0 * (size::rim_room(f) / size::top(f).max(2.0)).min(1.0).asin().to_degrees() / self.vehicle_on(f).base.max(1.0);
                 let most = 0.9 * twist * (long * 0.5).min(usual * 0.6) / 1.5;
                 (full * (usual / f.radius).min(1.0)).min(most) * if left { 1.0 } else { -1.0 }
             }
@@ -1723,7 +1821,7 @@ impl Track {
             }
         }
         // An end can only hold one other. Roads do not go on in rails.
-        let road: HashMap<u32, bool> = out.pieces.iter().map(|p| (p.id, p.fields.is_road())).collect();
+        let road: HashMap<u32, Sort> = out.pieces.iter().map(|p| (p.id, p.fields.sort())).collect();
         out.joints.retain(|(a, b)| {
             let free = road[&a.0] == road[&b.0] && !taken.contains(a) && !taken.contains(b);
             if free {
@@ -1917,7 +2015,7 @@ impl Track {
         let mut best: Option<(f64, End, End)> = None;
         for (i, a) in solved.open.iter().enumerate() {
             // Never the ends of one piece, such as both ways out of a junction.
-            for b in solved.open[i + 1..].iter().filter(|b| b.0 != a.0 && solved.is_road(b.0) == solved.is_road(a.0)) {
+            for b in solved.open[i + 1..].iter().filter(|b| b.0 != a.0 && solved.sort(b.0) == solved.sort(a.0)) {
                 let (p, q) = (solved.port(*a)?, solved.port(*b)?);
                 let d = p.pos.distance(q.pos) + between(p.yaw + 180.0, q.yaw).abs() + (p.pitch + q.pitch).abs();
                 if best.is_none_or(|b| d < b.0) {
@@ -2006,6 +2104,7 @@ impl Track {
         let v = &self.vehicle;
         for (i, s) in solved.pieces.iter().enumerate() {
             let f = &s.fields;
+            let v = &self.vehicle_on(f);
             for r in s.routes.iter().filter(|r| r.spots.len() > 1) {
                 let l = r.length();
                 // How tight it bends, sideways and up or down.
@@ -2055,7 +2154,14 @@ impl Track {
         let all = marks(solved);
         let widest = all.iter().map(|m| m.half).fold(10.0, f64::max) * 2.0 + v.width;
         let squares = Squares::new(&all, widest.max(20.0));
-        let joined: HashSet<(u32, u32)> = solved.joints.iter().flat_map(|(a, b)| [(a.0, b.0), (b.0, a.0)]).collect();
+        let mut joined: HashSet<(u32, u32)> = solved.joints.iter().flat_map(|(a, b)| [(a.0, b.0), (b.0, a.0)]).collect();
+        // The next but one is as near, if the piece between them is very short.
+        for s in solved.pieces.iter().filter(|s| s.routes.len() == 1 && s.routes[0].length() < 70.0) {
+            let by: Vec<u32> = solved.joints.iter().filter_map(|(a, b)| if a.0 == s.id { Some(b.0) } else if b.0 == s.id { Some(a.0) } else { None }).collect();
+            if let [a, b] = by[..] {
+                joined.extend([(a, b), (b, a)]);
+            }
+        }
         // Level crossings are where they should be.
         let (levels, bad) = cross::levels(solved);
         let crossed: HashSet<(u32, u32)> = levels.iter().flat_map(|l| l.rails.iter().flat_map(|r| [(l.road.id, r.0), (r.0, l.road.id)])).collect();
@@ -2128,7 +2234,7 @@ impl Track {
 
     /// Whether the car gets around bends of these radii.
     fn fits(&self, f: &Fields, side: f64, up: f64, say: &mut dyn FnMut(String)) {
-        let v = &self.vehicle;
+        let v = &self.vehicle_on(f);
         if f.section == Section::Marble || f.is_road() {
             return;
         }
@@ -2187,6 +2293,12 @@ impl Track {
                 })
             };
             let holds = |s: &Spot| s.u.z > 0.55 && s.p.z - ground(s.p) > low;
+            // A loop hangs from its top, with a leg on each side.
+            if let (Kind::Loop { shift, .. }, Some(r_)) = (&p.kind, p.routes.first()) {
+                let s = r_.spot(r_.length() / 2.0);
+                let spot = Spot { p: s.p + DVec3::Z * 3.0, t: DVec3::new(-s.t.x, -s.t.y, 0.0).normalize_or(DVec3::X), u: DVec3::Z, s: s.s };
+                out.push(Post { piece: p.id, index: usize::MAX, spot, apart: shift.abs() / 2.0 + half + self.vehicle_on(&p.fields).width / 2.0 + r + 4.0, ground: ground(s.p) });
+            }
             let mut count = 0;
             for (route, r_) in p.routes.iter().enumerate() {
                 let l = r_.length();

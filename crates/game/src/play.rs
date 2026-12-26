@@ -21,6 +21,10 @@
 //!     expect things N | parts N | looks N    buildings and trees, parts of the open
 //!                       building, and buildings that do not look the same
 //!     expect pieces N | open N | mouths N | cars N | chosen N | way N | same | changed | riding | sky | moving
+//!     expect trains N | rounds N | lost N    trains on the track, how often a roller
+//!                       coaster came back at least, and those that got stuck
+//!     expect step N     where the first steps are
+//!     hour H            the time of day
 //!     mark              remembers the city for `same` and `changed`
 //!     open FILE.json    a city from anywhere
 //!     clock             begins to measure frames, as fast as they can be
@@ -47,6 +51,7 @@ enum Order {
     Inside(Vec3),
     Window(f32, f32),
     Type(String),
+    Hour(f32),
     Mark,
     Open(String),
     Clock(Option<String>),
@@ -75,9 +80,9 @@ pub struct Script {
     frames: Option<Vec<f32>>,
 }
 
-const KEYS: [KeyCode; 38] = {
+const KEYS: [KeyCode; 39] = {
     use KeyCode::*;
-    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
+    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyM, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
 };
 
 impl Script {
@@ -109,6 +114,7 @@ impl Script {
                 ["window", w, h] => vec![Order::Window(n(w)?, n(h)?)],
                 ["clock"] => vec![Order::Clock(None)],
                 ["clock", ..] => vec![Order::Clock(Some(line[6..].into()))],
+                ["hour", h] => vec![Order::Hour(n(h)?)],
                 ["mark"] => vec![Order::Mark],
                 ["hold", k, s] => vec![Order::Key(key(k)?, true), Order::Wait(n(s)?), Order::Key(key(k)?, false)],
                 ["scroll", s] => vec![Order::Scroll(n(s)?)],
@@ -116,7 +122,7 @@ impl Script {
                 ["shot", file] => vec![Order::Shot(file.into())],
                 ["expect", "land", x, z, h] => vec![Order::Land(n(x)?, n(z)?, n(h)?)],
                 ["expect", what @ ("riding" | "driving" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
-                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "things" | "parts" | "looks"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
+                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "things" | "parts" | "looks" | "step" | "trains" | "rounds" | "lost"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
                 _ => return Err(bad()),
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
@@ -131,13 +137,14 @@ impl Plugin for Play {
     fn build(&self, app: &mut App) {
         // Its own folder, away from the cities of the player.
         let folder = std::env::temp_dir().join(format!("trackgame-play-{}", std::process::id()));
-        app.insert_resource(crate::files::Folder(folder)).insert_resource(self.0.clone()).add_systems(First, play);
+        app.insert_resource(crate::files::Folder(folder)).insert_resource(self.0.clone()).insert_resource(crate::files::Settings { silent: true, ..default() }).add_systems(First, play);
     }
 }
 
 #[derive(SystemParam)]
 struct Hands<'w> {
     lay: Res<'w, crate::lay::Lay>,
+    steps: Res<'w, crate::steps::Steps>,
     marks: ResMut<'w, crate::ui::Marks>,
     moved: MessageWriter<'w, CursorMoved>,
     button: MessageWriter<'w, MouseButtonInput>,
@@ -241,6 +248,7 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 fail(format!("expected the land to be {h} m high, and it is {is:.2}"));
             }
         }
+        Order::Hour(h) => town.city.hour = h,
         Order::Mark => script.mark = seen(&town),
         Order::Button(down) => {
             let b = MouseButtonInput { button: MouseButton::Left, state: state(down), window };
@@ -273,6 +281,11 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 "open" => solved.open.len(),
                 "mouths" => town.city.ground().mouths(),
                 "cars" => yard.cars(),
+                "step" => hands.steps.at + 1,
+                "trains" => yard.trains().count(),
+                // At least so many times.
+                "rounds" => n.min(yard.train().and_then(|t| t.coast.as_ref()).map_or(0, |c| c.rounds as usize)),
+                "lost" => yard.runs.iter().filter(|r| r.told.is_some()).count(),
                 "autos" => streets.poses.len(),
                 // At least so many of them drive.
                 "going" => n.min(streets.traffic.autos.iter().filter(|a| a.speed > 1.0).count()),
@@ -284,7 +297,7 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 "same" => (seen(&town) != script.mark) as usize,
                 "riding" => (*view == View::Sky) as usize,
                 "sky" => (*view != View::Sky) as usize,
-                _ => yard.train.as_ref().is_none_or(|t| t.speed() < 1.0) as usize,
+                _ => yard.train().is_none_or(|t| t.speed() < 1.0) as usize,
             };
             if is != n {
                 fail(format!("expected {what} {n}, and it is {is}. News: {:?}", town.news.as_ref().map(|n| &n.text)));

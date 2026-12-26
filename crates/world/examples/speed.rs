@@ -76,7 +76,7 @@ fn main() {
     many.apply(Command::Place(Arc::new(Blueprint { things, ..Default::default() }), Put::Ground(DVec3::ZERO, 0.0))).unwrap();
     if let Some(file) = std::env::args().nth(1) {
         let piece = many.track().pieces[0].id;
-        many.apply(Command::Train(Some(Stock { piece, cars: 6, speed: 140.0 }))).unwrap();
+        many.apply(Command::Train(1, Some(Stock { piece, cars: 6, speed: 140.0 }))).unwrap();
         std::fs::write(file, many.save()).unwrap();
         return;
     }

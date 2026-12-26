@@ -5,6 +5,7 @@ use crate::lay::Lay;
 use crate::{Ask, Step, Town};
 use bevy::prelude::*;
 use bevy::tasks::{AsyncComputeTaskPool, Task, block_on};
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use world::{Blueprint, City, Map};
 
@@ -15,7 +16,7 @@ const BEFORE: &str = "Autosave before";
 const EVERY: f32 = 5.0;
 
 pub fn plugin(app: &mut App) {
-    app.add_systems(Startup, start).add_systems(Update, ask.in_set(Step::Change)).add_systems(Last, auto.before(crate::leave));
+    app.init_resource::<Settings>().add_systems(Startup, start).add_systems(Last, keep.before(crate::leave)).add_systems(Update, ask.in_set(Step::Change)).add_systems(Last, auto.before(crate::leave));
 }
 
 /// The folder for everything the game keeps. A script gets one of its own, so
@@ -35,6 +36,47 @@ impl Default for Folder {
             var("XDG_DATA_HOME").unwrap_or_else(|| home().join(".local/share"))
         };
         Self(base.join("TrackGame"))
+    }
+}
+
+/// What the player likes, in every city.
+#[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub volume: f32,
+    pub mute: bool,
+    /// The player knows the first steps, or does not want to see them.
+    pub learnt: bool,
+    /// Scripts play without a sound.
+    #[serde(skip)]
+    pub silent: bool,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self { volume: 0.7, mute: false, learnt: false, silent: false }
+    }
+}
+
+impl Settings {
+    /// How loud everything is.
+    pub fn loud(&self) -> f32 {
+        if self.mute || self.silent { 0.0 } else { self.volume.clamp(0.0, 1.0) }
+    }
+}
+
+/// Writes them down a moment after they changed, and before the game ends.
+fn keep(settings: Res<Settings>, folder: Res<Folder>, time: Res<Time<Real>>, mut last: Local<Option<(Settings, f32)>>, exit: MessageReader<AppExit>) {
+    let now = time.elapsed_secs();
+    let (was, since) = last.get_or_insert_with(|| (settings.clone(), now));
+    if *was == *settings || now - *since < 1.0 && exit.is_empty() {
+        return;
+    }
+    (*was, *since) = (settings.clone(), now);
+    let path = folder.0.join("settings.json");
+    let text = serde_json::to_string_pretty(&*settings).unwrap_or_default();
+    if let Err(e) = std::fs::create_dir_all(&folder.0).and_then(|_| std::fs::write(path, text)) {
+        warn!("The settings could not be saved: {e}");
     }
 }
 
@@ -99,7 +141,10 @@ pub fn proper(name: &str) -> Result<String, String> {
     Ok(name.into())
 }
 
-fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>) {
+fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>, mut settings: ResMut<Settings>) {
+    let silent = settings.silent;
+    *settings = std::fs::read_to_string(folder.0.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    settings.silent = silent;
     for name in folder.list(Shelf::Blueprints) {
         match folder.read(Shelf::Blueprints, &name).and_then(|t| Blueprint::load(&t)) {
             Ok(b) => kit.keep(&name, b, town.city.track()),
@@ -109,8 +154,13 @@ fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>) {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder>, mut kit: ResMut<Kit>, mut lay: ResMut<Lay>, time: Res<Time<Real>>) {
+fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder>, mut kit: ResMut<Kit>, mut lay: ResMut<Lay>, mut settings: ResMut<Settings>, time: Res<Time<Real>>) {
     for a in asked.read() {
+        match a {
+            Ask::Volume(v) => (settings.volume, settings.mute) = (*v, false),
+            Ask::Mute => settings.mute = !settings.mute,
+            _ => {}
+        }
         let done: Result<String, String> = match a {
             Ask::Save(name) => proper(name).and_then(|name| {
                 folder.write(Shelf::Cities, &name, &town.city.save())?;

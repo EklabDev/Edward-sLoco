@@ -11,7 +11,7 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use std::collections::BTreeSet;
 use std::sync::Arc;
-use track::{End, Kind, Len, Own, Solid, skin};
+use track::{End, Kind, Len, Own, Solid, Sort, skin};
 use world::{Clip, Command, Dab, Laid, On, Put, Thing, Way, to_track, to_world};
 
 pub fn plugin(app: &mut App) {
@@ -180,10 +180,19 @@ impl Lay {
     pub fn is_road(&self) -> bool {
         track::is_road(&self.own)
     }
-    /// From rails to roads or back. Nothing of the one makes sense for the other.
+    pub fn sort(&self) -> Sort {
+        Sort::of(&self.own)
+    }
+    /// From rails to roads, to roller coasters or back. Nothing of the one makes
+    /// sense for the other.
     pub fn change_to(&mut self, own: &Own) {
-        if track::is_road(own) != self.is_road() {
+        if Sort::of(own) != self.sort() {
             (self.own, self.end) = (own.clone(), None);
+        } else if self.sort() == Sort::Coaster {
+            // Pieces of a roller coaster differ in more than their shape.
+            let mut new = own.clone();
+            new.extend(world::city::looks(&self.own));
+            self.own = new;
         }
     }
 
@@ -193,7 +202,8 @@ impl Lay {
     }
 }
 
-fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>, yard: Res<Yard>, kit: Res<Kit>, lay: Res<Lay>, mut ask: MessageWriter<Ask>) {
+#[allow(clippy::too_many_arguments)]
+fn keys(keys: Res<ButtonInput<KeyCode>>, town: Res<Town>, pointer: Res<Pointer>, view: Res<View>, yard: Res<Yard>, kit: Res<Kit>, lay: Res<Lay>, mut ask: MessageWriter<Ask>) {
     if !pointer.keys {
         return;
     }
@@ -201,7 +211,7 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>,
     let shift = keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]);
     let command = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]);
     // For roads, the same keys lay roads.
-    let item = |rail: &str, road: &str| kit.find(if lay.is_road() { road } else { rail }).map_or(Ask::Tool(Tool::Select), Ask::Item);
+    let item = |rail: &str, road: &str, coaster: &str| kit.find(match lay.sort() { Sort::Rails => rail, Sort::Road => road, Sort::Coaster => coaster }).map_or(Ask::Tool(Tool::Select), Ask::Item);
     for k in keys.get_just_pressed() {
         let a = match k {
             _ if command && !sky => continue,
@@ -218,14 +228,15 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>,
             KeyCode::KeyX => Ask::Switch(None),
             KeyCode::KeyF => if sky { Ask::Ride } else { Ask::Leave },
             KeyCode::KeyV => Ask::NextSeat,
+            KeyCode::KeyM => Ask::Mute,
             KeyCode::Escape if !sky => Ask::Leave,
             _ if !sky => continue,
             KeyCode::Escape => Ask::Tool(Tool::Select),
-            KeyCode::Digit1 => item("Straight", "Road"),
-            KeyCode::Digit2 => item("Curve left", "Road left"),
-            KeyCode::Digit3 => item("Curve right", "Road right"),
-            KeyCode::Digit4 => item("Slope up", "Road up"),
-            KeyCode::Digit5 => item("Slope down", "Road down"),
+            KeyCode::Digit1 => item("Straight", "Road", "Coaster track"),
+            KeyCode::Digit2 => item("Curve left", "Road left", "Coaster left"),
+            KeyCode::Digit3 => item("Curve right", "Road right", "Coaster right"),
+            KeyCode::Digit4 => item("Slope up", "Road up", "Chain lift"),
+            KeyCode::Digit5 => item("Slope down", "Road down", "Drop"),
             KeyCode::Digit6 => Ask::Tool(Tool::Draw),
             KeyCode::Digit7 => Ask::Tool(Tool::Join),
             KeyCode::Digit8 => Ask::Tool(Tool::Land),
@@ -241,7 +252,10 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, view: Res<View>,
                 Some(id) if lay.chosen.len() == 1 => Ask::Open(*id),
                 _ => continue,
             },
-            KeyCode::KeyT => Ask::Train(if yard.cars() > 0 { 0 } else { 3 }),
+            KeyCode::KeyT => match Yard::site(&town, &lay).and_then(|p| yard.on(&town, p)) {
+                Some(id) if yard.run().is_some_and(|r| r.id == id) => Ask::Train(0),
+                _ => Ask::NewTrain,
+            },
             _ => continue,
         };
         ask.write(a);
@@ -254,10 +268,10 @@ const NEAR: f32 = 34.0;
 const SNAP: f64 = 90.0;
 
 /// The open end under the mouse, of a road, of rails, or of any of them.
-fn end_at(town: &Town, camera: &Camera, eye: &GlobalTransform, at: Vec2, but: Option<End>, road: Option<bool>) -> Option<End> {
+fn end_at(town: &Town, camera: &Camera, eye: &GlobalTransform, at: Vec2, but: Option<End>, sort: Option<Sort>) -> Option<End> {
     let solved = town.city.solved();
     let far = |e: &End| Some(camera.world_to_viewport(eye, to_world(solved.port(*e)?.pos)).ok()?.distance(at));
-    solved.open.iter().filter(|e| Some(**e) != but && road.is_none_or(|r| solved.is_road(e.0) == r)).filter_map(|e| Some((far(e)?, *e))).filter(|f| f.0 < NEAR).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1)
+    solved.open.iter().filter(|e| Some(**e) != but && sort.is_none_or(|r| solved.sort(e.0) == r)).filter_map(|e| Some((far(e)?, *e))).filter(|f| f.0 < NEAR).min_by(|a, b| a.0.total_cmp(&b.0)).map(|f| f.1)
 }
 
 /// The piece under a ray, and how far away it is.
@@ -304,7 +318,7 @@ fn under(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, yard: Res<Yard>, cars: Res<Streets>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
+fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, mut yard: ResMut<Yard>, cars: Res<Streets>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
     if *view != View::Sky {
         return;
     }
@@ -344,15 +358,18 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
         } else if let Some((at, ray)) = ray.filter(|_| still) {
             match lay.tool {
                 Tool::Select => {
-                    let car = train::hit(&yard, ray, &town);
+                    let car = train::hit(&yard, ray);
                     let piece = under(&town, ray);
-                    let auto = streets::hit(&cars, ray).filter(|a| car.is_none_or(|c| a.1 < c.1) && piece.is_none_or(|p| a.1 < p.1 + 1.0));
+                    let auto = streets::hit(&cars, ray).filter(|a| car.is_none_or(|c| a.1 < c.2) && piece.is_none_or(|p| a.1 < p.1 + 1.0));
                     if let Some((id, _)) = auto.filter(|_| !shift && !command) {
                         *view = View::Auto { id, seat: 0, yaw: 0.0, pitch: 0.0 };
                         return;
                     }
                     match (car, piece.map(|p| p.0)) {
-                        (Some((car, far)), _) if !shift && !command && piece.is_none_or(|p| far < p.1) => *view = View::Seat { car, seat: 0, yaw: 0.0, pitch: 0.0 },
+                        (Some((id, car, far)), _) if !shift && !command && piece.is_none_or(|p| far < p.1) => {
+                            yard.now = id;
+                            *view = View::Seat { car, seat: 0, yaw: 0.0, pitch: 0.0 };
+                        }
                         (_, Some(id)) if command => lay.chosen.extend(town.city.connected(&[id].into())),
                         (_, Some(id)) if shift => {
                             if !lay.chosen.remove(&id) {
@@ -363,12 +380,12 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
                         _ => {}
                     }
                 }
-                Tool::Join => match (lay.end, end_at(&town, camera, eye, at, lay.end, lay.end.map(|e| town.city.solved().is_road(e.0)))) {
+                Tool::Join => match (lay.end, end_at(&town, camera, eye, at, lay.end, lay.end.map(|e| town.city.solved().sort(e.0)))) {
                     (None, Some(e)) => lay.end = Some(e),
                     (Some(_), Some(_)) => _ = ask.write(Ask::Build),
                     _ => lay.end = None,
                 },
-                Tool::Piece => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now), Some(lay.is_road()))) {
+                Tool::Piece => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now), Some(lay.sort()))) {
                     // On from there, instead of from where it was.
                     Some(other) => (lay.end, lay.mine) = (Some(other), 0),
                     None => _ = ask.write(Ask::Build),
@@ -397,7 +414,7 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
     if buttons.just_pressed(MouseButton::Left) && !lay.carried {
         lay.down = Some(at);
         match lay.tool {
-            Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None, Some(lay.is_road())), to: None, round: false, points: vec![p] }),
+            Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None, Some(lay.sort())), to: None, round: false, points: vec![p] }),
             Tool::Select if shift => lay.frame = Some(at),
             Tool::Select => {
                 let hit = under(&town, ray).filter(|p| lay.chosen.contains(&p.0));
@@ -416,7 +433,7 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
         if line.points.last().is_none_or(|p| p.distance(place) > 12.0) {
             line.points.push(place);
         }
-        line.to = end_at(&town, camera, eye, at, line.from, Some(track::is_road(&lay.own)));
+        line.to = end_at(&town, camera, eye, at, line.from, Some(Sort::of(&lay.own)));
         let long: f64 = line.points.windows(2).map(|w| w[0].distance(w[1])).sum();
         line.round = line.from.is_none() && line.to.is_none() && long > 1000.0 && place.distance(line.points[0]) < 150.0;
     }
@@ -450,12 +467,12 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
         Tool::Draw => lay.line.as_ref().and_then(|l| {
             let mut made = world::stroke(city, &l.points, l.from, l.to, l.round)?;
             // It looks like the track that it goes on from.
-            let own = l.from.or(l.to).and_then(|e| city.track().piece(e.0)).map(|p| &p.own).or(lay.is_road().then_some(&lay.own)).map(world::city::looks).unwrap_or_default();
+            let own = l.from.or(l.to).and_then(|e| city.track().piece(e.0)).map(|p| &p.own).or((lay.sort() != Sort::Rails).then_some(&lay.own)).map(world::city::looks).unwrap_or_default();
             made.iter_mut().for_each(|m| m.own.extend(own.clone()));
             Some(Command::Lay(made))
         }),
         Tool::Join => lay.end.and_then(|a| {
-            let Some(b) = near(Some(a), Some(solved.is_road(a.0))).filter(|b| b.0 != a.0) else {
+            let Some(b) = near(Some(a), Some(solved.sort(a.0))).filter(|b| b.0 != a.0) else {
                 lay.found = None;
                 return None;
             };
@@ -466,16 +483,16 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
         }),
         Tool::Piece => {
             // Straight from the toolbox, it goes where the mouse is.
-            let end = lay.end.filter(|_| !lay.carried).or_else(|| near(None, Some(lay.is_road())));
+            let end = lay.end.filter(|_| !lay.carried).or_else(|| near(None, Some(lay.sort())));
             let on = end.map(On::End).or_else(|| Some(On::Ground(place()?, lay.yaw)));
             on.map(|on| Command::Lay(vec![Laid { mine: if end.is_some() { lay.mine } else { 0 }, ..Laid::new(lay.kind.clone(), lay.own.clone(), on) }]))
         }
         Tool::Paste => lay.hold.as_ref().and_then(|clip| {
             let open = &clip.solved.open;
             // One of its ends that can go there.
-            let fits = |to: &End| open.iter().filter(|e| clip.solved.is_road(e.0) == solved.is_road(to.0)).count();
+            let fits = |to: &End| open.iter().filter(|e| clip.solved.sort(e.0) == solved.sort(to.0)).count();
             let put = match near(None, None).filter(|to| fits(to) > 0) {
-                Some(to) => Put::Join { mine: *open.iter().filter(|e| clip.solved.is_road(e.0) == solved.is_road(to.0)).nth(lay.mine % fits(&to))?, to },
+                Some(to) => Put::Join { mine: *open.iter().filter(|e| clip.solved.sort(e.0) == solved.sort(to.0)).nth(lay.mine % fits(&to))?, to },
                 None => {
                     let deck = || {
                         let ray = camera.viewport_to_world(eye, pointer.at?).ok()?;
@@ -730,7 +747,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                         lay.take(Tool::Select);
                     }
                     let roads = new.iter().any(|id| town.city.solved().is_road(*id));
-                    town.say(&time, if roads { "All ends are joined." } else { "The circuit is closed." }, false);
+                    town.say(&time, if roads { "All ends are joined." } else { "The circuit is closed. Key T puts a train on it." }, false);
                 }
             }
             Err(e) => town.say(&time, e, true),
@@ -823,7 +840,7 @@ fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghos
             None => {
                 let children: Vec<Entity> = clip.solved.pieces.iter().map(|p| commands.spawn(show(p, &tints.good)).id()).collect();
                 let e = commands.spawn((place, Visibility::default())).add_children(&children).id();
-                ghost.stands = clip.part.things.iter().map(|t| commands.spawn((Mesh3d(models.of(&t.what, &mut meshes)[0].clone()), MeshMaterial3d(tints.house[0].clone()), there(t))).id()).collect();
+                ghost.stands = clip.part.things.iter().map(|t| commands.spawn((Mesh3d(models.of(&t.what, &mut meshes).near), MeshMaterial3d(tints.house[0].clone()), there(t))).id()).collect();
                 ghost.part = Some((clip.clone(), e, children));
                 ghost.fine = None;
             }
@@ -893,8 +910,8 @@ fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, v
     }
     let solved = town.city.solved();
     // Only those that something can go on from.
-    let road = matches!(lay.tool, Tool::Piece | Tool::Draw).then_some(lay.is_road()).or(if lay.tool == Tool::Join { lay.end.map(|e| solved.is_road(e.0)) } else { None });
-    for e in solved.open.iter().filter(|e| road.is_none_or(|r| solved.is_road(e.0) == r)) {
+    let sort = matches!(lay.tool, Tool::Piece | Tool::Draw).then_some(lay.sort()).or(if lay.tool == Tool::Join { lay.end.map(|e| solved.sort(e.0)) } else { None });
+    for e in solved.open.iter().filter(|e| sort.is_none_or(|r| solved.sort(e.0) == r)) {
         let Some(p) = solved.port(*e) else { continue };
         let at = to_world(p.pos + DVec3::Z * 12.0);
         // As large on the screen from far away.

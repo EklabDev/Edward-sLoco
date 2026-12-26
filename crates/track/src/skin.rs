@@ -1,7 +1,7 @@
 //! What track looks like: triangles for a piece and for the pillars under it.
 //! Light enough for a whole city, and not meant to be printed.
 
-use crate::{Fields, Kind, LANE, Port, Post, Section, Sides, Solid, Spot, cross::Level, size};
+use crate::{Drive, Fields, Kind, LANE, Port, Post, Section, Sides, Solid, Spot, cross::Level, size};
 use glam::{DVec2, DVec3, Vec3};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -98,6 +98,10 @@ pub fn piece(solid: &Solid) -> Skin {
         out.road(solid);
         return out;
     }
+    if f.is_coaster() {
+        out.coaster(solid);
+        return out;
+    }
     let (half, h) = (f.half(), f.height);
     let [low, high] = size::sleepers(f);
     let slope = (h * 0.6).min(f.width * 0.12);
@@ -142,6 +146,71 @@ pub fn piece(solid: &Solid) -> Skin {
         _ => {}
     }
     out
+}
+
+impl Skin {
+    /// Two tubes over a spine, flat rails over a box, or beams of wood.
+    fn coaster(&mut self, solid: &Solid) {
+        let f = &solid.fields;
+        let (side, mid, h, thick) = (f.gauge / 2.0, size::rail_middle(f), f.height, f.rail / 2.0);
+        let round = |x: f64, y: f64, r: f64, n: usize| (0..n).map(|i| DVec2::new(x, y) + DVec2::from_angle(std::f64::consts::TAU * (i as f64 + 0.5) / n as f64) * r).collect::<Vec<_>>();
+        for r in solid.routes.iter().filter(|r| r.spots.len() > 1) {
+            let l = r.length();
+            let places = |every: f64| {
+                let n = (l / every).round().max(1.0) as usize;
+                (0..n).map(move |i| r.spot(l * (i as f64 + 0.5) / n as f64))
+            };
+            for x in f.lanes_at() {
+                match f.section {
+                    Section::Wooden => {
+                        for k in [x - side, x + side] {
+                            self.sweep(&r.spots, &rect([k - 1.8, k + 1.8], [0.0, h]), Part::Bed);
+                            self.sweep(&r.spots, &rect([k - 1.3, k + 1.3], [h - 0.1, h + 0.8]), Part::Rail);
+                        }
+                    }
+                    Section::Box => {
+                        self.sweep(&r.spots, &rect([x - 3.5, x + 3.5], [0.0, h]), Part::Bed);
+                        for k in [x - side, x + side] {
+                            self.sweep(&r.spots, &rect([k - 1.5, k + 1.5], [mid - f.rail * 0.4, mid + f.rail * 0.4]), Part::Rail);
+                        }
+                    }
+                    _ => {
+                        self.sweep(&r.spots, &round(x, h / 2.0, h / 2.0, 8), Part::Bed);
+                        for k in [x - side, x + side] {
+                            self.sweep(&r.spots, &round(k, mid, thick, 6), Part::Rail);
+                        }
+                    }
+                }
+                let tie = if f.section == Section::Wooden {
+                    rect([x - side - 4.0, x + side + 4.0], [h * 0.25, h * 0.6])
+                } else {
+                    vec![DVec2::new(x - 1.6, h * 0.6), DVec2::new(x + 1.6, h * 0.6), DVec2::new(x + side, mid - 0.6), DVec2::new(x + side, mid + 0.4), DVec2::new(x - side, mid + 0.4), DVec2::new(x - side, mid - 0.6)]
+                };
+                if f.ties > 0.0 {
+                    places(f.ties).for_each(|s| self.block(&s, 0.7, &tie, Part::Tie));
+                }
+                let top = if f.section == Section::Wooden { h } else { mid };
+                match f.drive {
+                    Drive::None => {}
+                    Drive::Lift => self.sweep(&r.spots, &rect([x - 1.0, x + 1.0], [top - 0.4, top + 1.2]), Part::Girder),
+                    Drive::Brakes => places(14.0).for_each(|s| [-3.0, 3.0].iter().for_each(|k| self.block(&s, 5.0, &rect([x + k - 0.6, x + k + 0.6], [top - 0.6, top + 2.6]), Part::Stop))),
+                    Drive::Launch => places(9.0).for_each(|s| self.block(&s, 3.2, &rect([x - 2.6, x + 2.6], [top - 0.4, top + 1.4]), Part::Roof)),
+                }
+            }
+            if f.drive == Drive::Lift {
+                // Steps beside the chain, with something to hold on to.
+                let a = f.half() + 3.0;
+                self.sweep(&r.spots, &rect([-a - 8.0, -a], [h * 0.4, h * 0.4 + 1.0]), Part::Deck);
+                self.sweep(&r.spots, &rect([-a - 8.0, -a - 7.2], [h + 9.5, h + 10.5]), Part::Trim);
+                places(24.0).for_each(|s| self.block(&s, 0.5, &rect([-a - 8.0, -a - 7.2], [h * 0.4, h + 10.0]), Part::Trim));
+            }
+        }
+        if let (Kind::Station { sides, platform, .. }, Some(r)) = (&solid.kind, solid.routes.first().filter(|r| r.spots.len() > 1)) {
+            for k in [(*sides != Sides::Right).then_some(1.0), (*sides != Sides::Left).then_some(-1.0)].into_iter().flatten() {
+                self.platform(r, f, k, *platform);
+            }
+        }
+    }
 }
 
 /// How far a platform stays away from the middle of the track, and how high it
@@ -340,13 +409,15 @@ pub struct Span {
     pub spots: Vec<Spot>,
     pub half: f64,
     pub height: f64,
+    /// Where ways meet, its sides would stand in the middle of others.
+    pub sides: bool,
 }
 
 pub fn spans(all: &[Span]) -> Skin {
     let mut out = Skin::new(DVec3::ZERO);
     for s in all {
         out.sweep(&s.spots, &rect([0.6 - s.half, s.half - 0.6], [-5.0, -0.2]), Part::Girder);
-        for k in [1.0, -1.0] {
+        for k in [1.0, -1.0].into_iter().filter(|_| s.sides) {
             let (a, b) = (k * (s.half - 0.4), k * (s.half + 1.4));
             out.sweep(&s.spots, &rect([a.min(b), a.max(b)], [-7.0, s.height + 5.0]), Part::Girder);
         }

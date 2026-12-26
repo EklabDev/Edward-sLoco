@@ -6,7 +6,7 @@ use crate::lay::{Lay, Tool};
 use crate::rails::Paint;
 use crate::site::Site;
 use crate::toy::Toy;
-use crate::{Step, Town};
+use crate::{Step, Town, sky};
 use bevy::camera::visibility::VisibilityRange;
 use bevy::math::DVec3;
 use bevy::platform::collections::{HashMap, HashSet};
@@ -30,6 +30,7 @@ const EAVES: f64 = 0.3;
 const STEEP: f64 = 0.75;
 
 const GLASS: Color = Color::srgb(0.38, 0.55, 0.66);
+const WARM: Color = Color::srgb(1.0, 0.8, 0.45);
 const STONE: Color = Color::srgb(0.6, 0.57, 0.52);
 const IRON: Color = Color::srgb(0.22, 0.25, 0.28);
 const WOOD: Color = Color::srgb(0.5, 0.34, 0.21);
@@ -43,19 +44,30 @@ pub fn paint(i: u8) -> Color {
 /// Every mesh that is in use, made once.
 #[derive(Resource, Default)]
 pub struct Looks {
-    /// From near, and from far.
-    houses: HashMap<Arc<Design>, [Handle<Mesh>; 2]>,
-    props: HashMap<Prop, Handle<Mesh>>,
+    houses: HashMap<Arc<Design>, Look>,
+    props: HashMap<Prop, Look>,
+}
+
+/// The meshes of something, from near and from far, and what shines of them.
+#[derive(Clone)]
+pub struct Look {
+    pub near: Handle<Mesh>,
+    far: Option<Handle<Mesh>>,
+    glow: [Option<Handle<Mesh>>; 2],
 }
 
 impl Looks {
-    pub fn of(&mut self, what: &What, meshes: &mut Assets<Mesh>) -> [Handle<Mesh>; 2] {
+    pub fn of(&mut self, what: &What, meshes: &mut Assets<Mesh>) -> Look {
+        let mut add = |mut t: Toy| (t.glow().map(|g| meshes.add(g)), meshes.add(t.mesh()));
         match what {
-            What::House(d) => self.houses.entry(d.clone()).or_insert_with(|| [true, false].map(|near| meshes.add(house(d, near).mesh()))).clone(),
-            What::Prop(p) => {
-                let m = self.props.entry(*p).or_insert_with(|| meshes.add(prop(*p).mesh())).clone();
-                [m.clone(), m]
-            }
+            What::House(d) => self.houses.entry(d.clone()).or_insert_with(|| {
+                let [(a, near), (b, far)] = [true, false].map(|n| add(house(d, n)));
+                Look { near, far: Some(far), glow: [a, b] }
+            }).clone(),
+            What::Prop(p) => self.props.entry(*p).or_insert_with(|| {
+                let (glow, near) = add(prop(*p));
+                Look { near, far: None, glow: [glow, None] }
+            }).clone(),
         }
     }
 }
@@ -82,7 +94,7 @@ struct Shown {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn show(mut commands: Commands, town: Res<Town>, lay: Res<Lay>, site: Res<Site>, paint: Res<Paint>, mut shown: ResMut<Shown>, mut looks: ResMut<Looks>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>) {
+fn show(mut commands: Commands, town: Res<Town>, lay: Res<Lay>, site: Res<Site>, paint: Res<Paint>, glow: Res<sky::Glow>, mut shown: ResMut<Shown>, mut looks: ResMut<Looks>, mut meshes: ResMut<Assets<Mesh>>, mut places: Query<&mut Transform>) {
     let city = &town.city;
     let open = lay.house().map(|id| (id, site.level, site.roofs));
     let moved = shown.revision != city.revision();
@@ -116,14 +128,21 @@ fn show(mut commands: Commands, town: Res<Town>, lay: Res<Lay>, site: Res<Site>,
             (What::House(d), Some((level, roofs))) => What::House(Arc::new(d.below(level, roofs))),
             _ => t.what.clone(),
         };
-        let [near, far] = looks.of(&what, &mut meshes);
+        let Look { near, far, glow: lit } = looks.of(&what, &mut meshes);
         let look = (MeshMaterial3d(paint.0.clone()), stand(city, t));
-        let new = if near == far || cut.is_some() {
-            vec![commands.spawn((Mesh3d(near), look)).id()]
-        } else {
-            let range = |a, b| VisibilityRange::abrupt(a, b);
-            vec![commands.spawn((Mesh3d(near), look.clone(), range(0.0, FAR))).id(), commands.spawn((Mesh3d(far), look, range(FAR, f32::MAX))).id()]
+        let range = |a, b| VisibilityRange::abrupt(a, b);
+        let new = match far.filter(|_| cut.is_none()) {
+            None => vec![commands.spawn((Mesh3d(near), look)).id()],
+            Some(far) => vec![commands.spawn((Mesh3d(near), look.clone(), range(0.0, FAR))).id(), commands.spawn((Mesh3d(far), look, range(FAR, f32::MAX))).id()],
         };
+        for ((e, m), r) in new.iter().zip(lit).zip([range(0.0, FAR), range(FAR, f32::MAX)]) {
+            if let Some(m) = m {
+                let lit = sky::shine(&mut commands, &glow, *e, m);
+                if new.len() > 1 {
+                    commands.entity(lit).insert(r);
+                }
+            }
+        }
         if let Some((_, old)) = shown.things.insert(t.id, ((t.clone(), cut), new)) {
             old.iter().for_each(|e| commands.entity(*e).despawn());
         }
@@ -212,6 +231,24 @@ impl Maker {
             self.block([x - thick, x + thick], along.map(|a| a + y), z, color);
         }
     }
+    /// The same with light behind it at night.
+    fn lit(&mut self, p: &Part, along: [f64; 2], thick: f64, z: [f64; 2]) {
+        // Not everybody is at home, and always the same ones.
+        let seed = (p.at[0] as u32 & 255) | (p.at[1] as u32 & 255) << 8 | (p.at[2] as u32) << 16 | (p.turn as u32) << 24;
+        let n = (seed ^ seed >> 7).wrapping_mul(2654435761) >> 24;
+        if p.piece != Piece::Shop && n % 9 < 4 {
+            return self.on(p, along, thick, z, GLASS);
+        }
+        let light = [WARM, Color::srgb(1.0, 0.72, 0.36), Color::srgb(0.98, 0.86, 0.6)][n as usize % 3];
+        let [x, y, l] = [p.at[0] as f64 * CELL, p.at[1] as f64 * CELL, p.at[2] as f64 * STOREY];
+        let mm = |v: [f64; 2]| v.map(|v| v / SCALE);
+        let z = mm(z.map(|z| z + l));
+        if p.turn.is_multiple_of(2) {
+            self.toy.lamp(mm(along.map(|a| a + x)), mm([y - thick, y + thick]), z, GLASS, light);
+        } else {
+            self.toy.lamp(mm([x - thick, x + thick]), mm(along.map(|a| a + y)), z, GLASS, light);
+        }
+    }
     fn rod(&mut self, from: [f64; 3], to: [f64; 3], r: f64, color: Color) {
         self.toy.rod(DVec3::from(from) / SCALE, DVec3::from(to) / SCALE, r / SCALE, color);
     }
@@ -277,7 +314,7 @@ pub fn house(d: &Design, near: bool) -> Toy {
                 let filled = if p.piece == Piece::Door || p.piece == Piece::Gate { trim } else { GLASS };
                 if !near && p.piece != Piece::Arch {
                     walls.entry((p.at[2], p.turn % 2, across, p.color)).or_default().insert(along);
-                    m.on(p, [a, b], HALF + 0.03, [low, top], filled);
+                    if filled == GLASS { m.lit(p, [a, b], HALF + 0.03, [low, top]) } else { m.on(p, [a, b], HALF + 0.03, [low, top], filled) }
                     continue;
                 }
                 let [from, to] = ends(p);
@@ -290,7 +327,7 @@ pub fn house(d: &Design, near: bool) -> Toy {
                 }
                 match p.piece {
                     Piece::Window | Piece::Shop => {
-                        m.on(p, [a, b], 0.03, [low, top], GLASS);
+                        m.lit(p, [a, b], 0.03, [low, top]);
                         m.on(p, [a, a + 0.09], 0.18, [low, top], trim);
                         m.on(p, [b - 0.09, b], 0.18, [low, top], trim);
                         m.on(p, [a, b], 0.18, [top - 0.09, top], trim);
@@ -302,7 +339,7 @@ pub fn house(d: &Design, near: bool) -> Toy {
                     }
                     Piece::Door => {
                         m.on(p, [a, b], 0.06, [0.1, top], trim);
-                        m.on(p, [a + 0.25, b - 0.25], 0.08, [1.35, 2.0], GLASS);
+                        m.lit(p, [a + 0.25, b - 0.25], 0.08, [1.35, 2.0]);
                         m.on(p, [b - 0.2, b - 0.1], 0.13, [1.05, 1.15], IRON);
                         m.on(p, [a - 0.1, b + 0.1], 0.5, [-0.2, 0.12], STONE);
                     }
@@ -556,7 +593,8 @@ pub fn prop(p: Prop) -> Toy {
             m.rod([0.0, 0.0, 0.7], [0.0, 0.0, 5.4], 0.065, IRON);
             m.rod([0.0, 0.0, 5.35], [0.0, -1.3, 5.5], 0.05, IRON);
             m.block([-0.16, 0.16], [-1.7, -1.0], [5.46, 5.6], IRON);
-            m.block([-0.12, 0.12], [-1.64, -1.06], [5.4, 5.46], Color::srgb(1.0, 0.95, 0.75));
+            let mm = |v: [f64; 2]| v.map(|v| v / SCALE);
+            m.toy.lamp(mm([-0.12, 0.12]), mm([-1.64, -1.06]), mm([5.4, 5.46]), Color::srgb(1.0, 0.95, 0.75), Color::srgb(1.0, 0.9, 0.66));
         }
         Prop::Bench => {
             [-0.7, 0.7].into_iter().for_each(|x| m.block([x - 0.05, x + 0.05], [-0.25, 0.3], [-0.4, 0.45], IRON));

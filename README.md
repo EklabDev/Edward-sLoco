@@ -1,6 +1,8 @@
 # TrackGame
 
-A 3D sandbox where you shape land, lay track and road, build a town, and ride through it. See [PLAN.md](PLAN.md) for the plan and its stages. Stages 1 to 5 are done: shape land and water, build track and roads with a toolbox and a track editor, put up houses and change them part by part, copy, paste, undo, save, and ride through it in a train or a car.
+A 3D sandbox where you shape land, lay track and road, build a town, and ride through it. See [PLAN.md](PLAN.md) for the plan and its stages. Stages 1 to 6 are done: shape land and water, build track, roads and roller coasters with a toolbox and a track editor, put up houses and change them part by part, copy, paste, undo, save, and ride through it by day or night in a train, a car or a roller coaster.
+
+The game shows the first steps when it opens on an empty map: how to build a roller coaster with a loop, and ride it. They are also in the window "Cities".
 
 ## Build and test
 
@@ -39,13 +41,14 @@ gh workflow run check.yml
 | Change what is chosen | Drag to move, R to turn, Delete to remove, or use the track editor |
 | Copy | Cmd+C, Cmd+X, Cmd+V, and Cmd+D for a copy at once. Click as often as you like, Esc when done |
 | Undo and redo | Cmd+Z, Shift+Cmd+Z |
-| Toolbox | Click a picture, or drag it into the world. Keys: 1 straight, 2 curve left, 3 curve right, 4 slope up, 5 slope down, 6 draw freely, 7 join two ends, 8 shape the land. While you build roads, 1 to 5 are the same for roads |
+| Toolbox | Click a picture, or drag it into the world. Keys: 1 straight, 2 curve left, 3 curve right, 4 slope up, 5 slope down, 6 draw freely, 7 join two ends, 8 shape the land. While you build roads or roller coasters, 1 to 5 are the same for those |
 | Shape the land | Land in the toolbox: raise, lower, smooth, flatten, paint, and how high the water is. Hold the mouse button, [ and ] change the size of the brush |
 | Track and land | Track makes its own banks, cuttings, bridges and tunnels, and gives the land back when it is removed. In the track editor a piece can be told to always shape the land, or to stand on a bridge instead of a bank |
 | Lay the blue piece | Click or Enter. R turns it, or attaches it by its next end |
 | Roads | Roads in the toolbox, or Draw and then "a road". In the track editor: one or two lanes each way, the pavement and the colours. Cars turn back where a road ends |
 | Level crossings | They appear by themselves where a road crosses rails at the same height. Trains and roads never join |
 | Cars | The slider at the bottom of the toolbox. They find their own way, drive on the right, and wait for each other and for trains |
+| Roller coasters | Roller coaster in the toolbox. A train rolls by its own weight, so it needs a chain lift or a launch, and a hill that is higher than what comes after it. In the track editor: tubes, box or wood, and whether trains roll, are lifted, braked or launched. If a train does not make it, the game says where and why |
 | Buildings, trees, lamps | In the toolbox, below the track. Beside a road, houses turn to it and stand wall to wall, and lamps and benches go onto the pavement. Hold Alt to put them exactly where the mouse is |
 | Change a building | Choose it and press B, or click "Change this building". Pick a part and click or drag on the grid. [ and ] change the storey, R turns stairs and gable roofs, Esc when done. "Empty floor" in the toolbox is a building to start from nothing |
 | Blueprints | Choose anything, give it a name and click Keep. Also in the building editor |
@@ -53,20 +56,22 @@ gh workflow run check.yml
 | Save and open | Cities, in the toolbox. The game also saves by itself, as Autosave |
 | Go on somewhere else | Click a green arrow, or N for new track |
 | Close the gap | C |
-| Train | T puts it on the track or away, Space stops it |
+| Train | T puts it on the track or away, Space stops it. There can be one on every separate track |
+| Time of day | The slider in the toolbox. With "Passes", time goes on by itself |
+| Sound | How loud it is, in the window "Cities". M turns it off and on |
 | Ride | Click the train or a car, or F. Drag to look around, V for the next seat or car, Esc to get out |
 
 On Windows and Linux, use Ctrl instead of Cmd.
 
-Cities and blueprints are in `~/Library/Application Support/TrackGame` on a Mac, in `%APPDATA%\TrackGame` on Windows, and in `~/.local/share/TrackGame` on Linux.
+Cities, blueprints and settings are in `~/Library/Application Support/TrackGame` on a Mac, in `%APPDATA%\TrackGame` on Windows, and in `~/.local/share/TrackGame` on Linux.
 
 ## Layout
 
 | Folder | What it holds |
 |---|---|
 | `crates/track` | Where track runs: pieces of rails and roads, junctions, level crossings, free paths, warnings, supports. Started as a copy of EKCAD's |
-| `crates/sim` | Trains that move along the track, and cars that find their way on the roads |
+| `crates/sim` | Trains that move along the track, roller coasters that roll by their weight, and cars that find their way on the roads |
 | `crates/world` | The land, what stands on it, how track shapes it and every change of it, and the scale between track (mm, z up) and world (m, y up) |
-| `crates/game` | The Bevy app |
+| `crates/game` | The Bevy app. All sounds are made in `sound.rs`, there are no sound files |
 
 Only `game` knows about graphics. `steam` from the plan is added when there is something to put in it.
