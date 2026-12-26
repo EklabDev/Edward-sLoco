@@ -150,6 +150,14 @@ fn some_cars() -> u32 {
 }
 /// The most things that can stand on the land.
 const MOST_THINGS: usize = 20_000;
+/// Less room than usual: so many pieces of track, and buildings and trees.
+static ROOM: std::sync::OnceLock<[usize; 2]> = std::sync::OnceLock::new();
+
+/// For a demo. Counts for all cities, until the game ends. A city that has more
+/// already can be opened and changed, but does not grow.
+pub fn limit(pieces: usize, things: usize) {
+    _ = ROOM.set([pieces, things]);
+}
 /// The same for chunks of land, which are larger: about 200 MB.
 const CHUNKS: usize = 10_000;
 
@@ -289,6 +297,14 @@ impl City {
         }
         if state.things.len() > MOST_THINGS.max(self.state.things.len()) {
             return Err("There is no room for more buildings and trees.".into());
+        }
+        if let Some([p, t]) = ROOM.get() {
+            if state.track.pieces.len() > *p.max(&self.state.track.pieces.len()) {
+                return Err(format!("The demo has room for {p} pieces of track. The full game has no such limit."));
+            }
+            if state.things.len() > *t.max(&self.state.things.len()) {
+                return Err(format!("The demo has room for {t} buildings and trees. The full game has room for {MOST_THINGS}."));
+            }
         }
         for p in pieces.iter().filter_map(|d| d.1.as_ref()) {
             mixes(&state.track, p)?;

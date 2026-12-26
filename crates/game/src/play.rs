@@ -10,6 +10,8 @@
 //!     cmd NAME          a key together with Cmd
 //!     down NAME / up NAME
 //!     hold NAME SECONDS
+//!     pad NAME [down|up]       a button of a controller, such as A or RT
+//!     stick left|right X Y SECONDS    to the right and up, from -1 to 1
 //!     type WORDS
 //!     on BUTTON         the mouse to a button with this name, scrolled into view
 //!     inside X Y Z      the mouse to a place in the open building, in its metres
@@ -24,6 +26,7 @@
 //!     expect trains N | rounds N | lost N    trains on the track, how often a roller
 //!                       coaster came back at least, and those that got stuck
 //!     expect step N     where the first steps are
+//!     expect said WORDS        part of the last news
 //!     hour H            the time of day
 //!     mark              remembers the city for `same` and `changed`
 //!     open FILE.json    a city from anywhere
@@ -36,11 +39,11 @@ use crate::camera::View;
 use crate::train::Yard;
 use bevy::ecs::system::SystemParam;
 use bevy::input::keyboard::{Key, KeyboardInput};
-use bevy::input::mouse::{MouseButtonInput, MouseScrollUnit, MouseWheel};
-use bevy::input::{ButtonState, touch::TouchPhase};
+use bevy::input::ButtonState;
+use bevy::input::gamepad::{GamepadConnection, GamepadConnectionEvent, GamepadInput, RawGamepadAxisChangedEvent, RawGamepadButtonChangedEvent, RawGamepadEvent};
 use bevy::prelude::*;
 use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
-use bevy::window::{CursorMoved, PrimaryWindow, WindowEvent};
+use bevy::window::PrimaryWindow;
 use std::collections::VecDeque;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -56,10 +59,13 @@ enum Order {
     Open(String),
     Clock(Option<String>),
     Land(f32, f32, f32),
+    Said(String),
     Train,
     /// The mouse to a car.
     Car,
     Button(bool),
+    /// A button or a stick of a controller.
+    Pad(GamepadInput, f32),
     Key(KeyCode, bool),
     Scroll(f32),
     Wait(f32),
@@ -76,6 +82,7 @@ pub struct Script {
     /// How often it looked for a button.
     tries: u32,
     mark: String,
+    pad: Option<Entity>,
     /// How long each frame took, in milliseconds.
     frames: Option<Vec<f32>>,
 }
@@ -103,6 +110,16 @@ impl Script {
                 ["press"] => vec![Order::Button(true)],
                 ["release"] => vec![Order::Button(false)],
                 ["click"] => vec![Order::Button(true), Order::Button(false)],
+                ["pad", b] => {
+                    let b = pad(b).ok_or_else(bad)?;
+                    vec![Order::Pad(b, 1.0), Order::Pad(b, 0.0)]
+                }
+                ["pad", b, "down"] => vec![Order::Pad(pad(b).ok_or_else(bad)?, 1.0)],
+                ["pad", b, "up"] => vec![Order::Pad(pad(b).ok_or_else(bad)?, 0.0)],
+                ["stick", side @ ("left" | "right"), x, y, s] => {
+                    let [a, b] = if side == "left" { [GamepadAxis::LeftStickX, GamepadAxis::LeftStickY] } else { [GamepadAxis::RightStickX, GamepadAxis::RightStickY] };
+                    vec![Order::Pad(a.into(), n(x)?), Order::Pad(b.into(), n(y)?), Order::Wait(n(s)?), Order::Pad(a.into(), 0.0), Order::Pad(b.into(), 0.0)]
+                }
                 ["key", k] => vec![Order::Key(key(k)?, true), Order::Key(key(k)?, false)],
                 ["cmd", k] => vec![Order::Key(KeyCode::SuperLeft, true), Order::Key(key(k)?, true), Order::Key(key(k)?, false), Order::Key(KeyCode::SuperLeft, false)],
                 ["down", k] => vec![Order::Key(key(k)?, true)],
@@ -120,6 +137,7 @@ impl Script {
                 ["scroll", s] => vec![Order::Scroll(n(s)?)],
                 ["wait", s] => vec![Order::Wait(n(s)?)],
                 ["shot", file] => vec![Order::Shot(file.into())],
+                ["expect", "said", ..] => vec![Order::Said(line[12..].into())],
                 ["expect", "land", x, z, h] => vec![Order::Land(n(x)?, n(z)?, n(h)?)],
                 ["expect", what @ ("riding" | "driving" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
                 ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "things" | "parts" | "looks" | "step" | "trains" | "rounds" | "lost"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
@@ -127,7 +145,7 @@ impl Script {
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
         }
-        Ok(Self { orders, until: 0.0, shooting: false, tries: 0, mark: String::new(), frames: None })
+        Ok(Self { orders, until: 0.0, shooting: false, tries: 0, mark: String::new(), pad: None, frames: None })
     }
 }
 
@@ -146,20 +164,10 @@ struct Hands<'w> {
     lay: Res<'w, crate::lay::Lay>,
     steps: Res<'w, crate::steps::Steps>,
     marks: ResMut<'w, crate::ui::Marks>,
-    moved: MessageWriter<'w, CursorMoved>,
-    button: MessageWriter<'w, MouseButtonInput>,
+    mouse: crate::pad::Mouse<'w>,
+    pads: MessageWriter<'w, RawGamepadEvent>,
+    plug: MessageWriter<'w, GamepadConnectionEvent>,
     key: MessageWriter<'w, KeyboardInput>,
-    wheel: MessageWriter<'w, MouseWheel>,
-    /// The panels read everything here.
-    all: MessageWriter<'w, WindowEvent>,
-}
-
-impl Hands<'_> {
-    fn point(&mut self, window: Entity, position: Vec2) {
-        let m = CursorMoved { window, position, delta: None };
-        self.all.write(m.clone().into());
-        self.moved.write(m);
-    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -193,13 +201,13 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 _ => crate::train::middle(&yard).map(|p| p + Vec3::Y),
             };
             match place.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()) {
-                Some(p) if p.cmpge(Vec2::ZERO).all() && p.cmplt(look.size()).all() => hands.point(window, p),
+                Some(p) if p.cmpge(Vec2::ZERO).all() && p.cmplt(look.size()).all() => hands.mouse.point(window, p),
                 _ => fail("that place is not in view".into()),
             }
         }
-        Order::At(x, y) => hands.point(window, Vec2::new(x, y)),
+        Order::At(x, y) => hands.mouse.point(window, Vec2::new(x, y)),
         Order::On(name) => match hands.marks.at.get(&name).copied() {
-            Some(p) => hands.point(window, p),
+            Some(p) => hands.mouse.point(window, p),
             // It may be scrolled out of sight, or not be there yet.
             None if script.tries < 30 => {
                 script.tries += 1;
@@ -211,7 +219,7 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
         Order::Inside(p) => {
             let at = crate::site::open(&town, &hands.lay).map(|(t, _)| crate::house::stand(&town.city, t).transform_point(world::to_world(p.as_dvec3() / world::SCALE)));
             match at.and_then(|p| camera.0.world_to_viewport(camera.1, p).ok()) {
-                Some(position) => hands.point(window, position),
+                Some(position) => hands.mouse.point(window, position),
                 None => fail("no building is open, or that place is not in view".into()),
             }
         }
@@ -221,7 +229,7 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 let text: String = c.into();
                 for down in [true, false] {
                     let k = KeyboardInput { key_code: KeyCode::KeyB, logical_key: Key::Character(text.as_str().into()), state: state(down), text: down.then(|| text.as_str().into()), repeat: false, window };
-                    hands.all.write(k.clone().into());
+                    hands.mouse.all.write(k.clone().into());
                     hands.key.write(k);
                 }
             }
@@ -248,15 +256,32 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 fail(format!("expected the land to be {h} m high, and it is {is:.2}"));
             }
         }
+        Order::Said(words) => {
+            let is = town.news.as_ref().map_or("nothing", |n| &n.text);
+            if !is.contains(&words) {
+                fail(format!("expected the game to say \"{words}\", and it said \"{is}\""));
+            }
+        }
         Order::Hour(h) => town.city.hour = h,
         Order::Mark => script.mark = seen(&town),
-        Order::Button(down) => {
-            let b = MouseButtonInput { button: MouseButton::Left, state: state(down), window };
-            hands.all.write(b.into());
-            hands.button.write(b);
+        Order::Button(down) => hands.mouse.press(window, down),
+        Order::Pad(input, value) => {
+            let Some(pad) = script.pad else {
+                // It is plugged in first, and the button comes after that.
+                let pad = commands.spawn_empty().id();
+                let c = GamepadConnection::Connected { name: "A script".into(), vendor_id: None, product_id: None };
+                hands.plug.write(GamepadConnectionEvent::new(pad, c));
+                script.pad = Some(pad);
+                script.orders.push_front((line, Order::Pad(input, value)));
+                return;
+            };
+            hands.pads.write(match input {
+                GamepadInput::Button(b) => RawGamepadEvent::Button(RawGamepadButtonChangedEvent::new(pad, b, value)),
+                GamepadInput::Axis(a) => RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, a, value)),
+            });
         }
         Order::Key(key_code, down) => _ = hands.key.write(KeyboardInput { key_code, logical_key: Key::Dead(None), state: state(down), text: None, repeat: false, window }),
-        Order::Scroll(y) => _ = hands.wheel.write(MouseWheel { unit: MouseScrollUnit::Line, x: 0.0, y, window, phase: TouchPhase::Moved }),
+        Order::Scroll(y) => hands.mouse.scroll(window, y),
         Order::Wait(s) => script.until = now + s,
         Order::Shot(file) => {
             script.shooting = true;
@@ -312,6 +337,13 @@ fn seen(town: &Town) -> String {
     let all = town.city.save();
     let Some((a, b)) = all.split_once("\"next\":") else { return all };
     format!("{a}{}", b.trim_start_matches(|c: char| c.is_ascii_digit()))
+}
+
+/// The buttons of a controller, by the names that players know.
+fn pad(name: &str) -> Option<GamepadInput> {
+    use GamepadButton::*;
+    let all = [("A", South), ("B", East), ("X", West), ("Y", North), ("LB", LeftTrigger), ("RB", RightTrigger), ("LT", LeftTrigger2), ("RT", RightTrigger2), ("View", Select), ("Menu", Start), ("Up", DPadUp), ("Down", DPadDown), ("Left", DPadLeft), ("Right", DPadRight)];
+    all.iter().find(|b| b.0 == name).map(|b| b.1.into())
 }
 
 fn state(down: bool) -> ButtonState {

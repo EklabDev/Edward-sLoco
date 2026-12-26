@@ -1,13 +1,20 @@
 //! The game: what is seen, heard and clicked.
 
+// From Steam, Windows would open a black window beside the game.
+#![cfg_attr(feature = "steam", windows_subsystem = "windows")]
+
+mod awards;
 mod camera;
+mod display;
 mod files;
 mod house;
 mod kit;
 mod lay;
 mod map;
+mod pad;
 mod play;
 mod rails;
+mod shop;
 mod site;
 mod sky;
 mod sound;
@@ -75,9 +82,10 @@ pub enum Ask {
     /// The time of day, from 0 to 24, and whether it goes on by itself.
     Hour(f32),
     Clock,
-    /// How loud everything is, from 0 to 1, and no sound at all or some again.
-    Volume(f32),
+    /// No sound at all, or some again.
     Mute,
+    /// Other settings.
+    Set(files::Settings),
     /// Shows the first steps, or puts them away for good.
     Steps(bool),
     /// Its speed, in millimetres of track per second.
@@ -92,6 +100,12 @@ pub enum Ask {
     Leave,
     Save(String),
     Load(String),
+    /// The city of somebody else.
+    Visit(std::path::PathBuf),
+    /// Puts a file where it is out of the way.
+    Discard(files::Shelf, String),
+    /// Into the Workshop, for everybody.
+    Share(files::Shelf, String),
     /// An empty city, so many metres wide.
     New(f32),
     /// What is chosen, as a blueprint.
@@ -132,7 +146,8 @@ impl Town {
 /// The mouse over the world. Nowhere while it is over a panel.
 #[derive(Resource, Default)]
 pub struct Pointer {
-    last: Option<Vec2>,
+    /// Where it was last, also over a panel.
+    pub last: Option<Vec2>,
     pub at: Option<Vec2>,
     pub by: Vec2,
     pub scroll: f32,
@@ -194,6 +209,11 @@ impl Drop for Door {
     }
 }
 
+/// Less room, for trying the game. `tools/steam/README.md` tells the same numbers.
+pub const DEMO: bool = cfg!(feature = "demo");
+pub const DEMO_MAP: f32 = 500.0;
+const DEMO_ROOM: [usize; 2] = [120, 40];
+
 fn main() -> AppExit {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let script = match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
@@ -226,7 +246,11 @@ fn main() -> AppExit {
         .add_systems(Last, (close, leave).chain())
         .init_resource::<files::Folder>()
         .init_resource::<kit::Kit>()
-        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (steps::plugin, ui::plugin)));
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (steps::plugin, display::plugin, pad::plugin, shop::plugin, awards::plugin, ui::plugin)));
+    if DEMO {
+        world::limit(DEMO_ROOM[0], DEMO_ROOM[1]);
+        app.world_mut().resource_mut::<Town>().city = world::City::new(world::Map::new(DEMO_MAP).unwrap());
+    }
     if let Some(s) = script {
         app.add_plugins(play::Play(s));
     }

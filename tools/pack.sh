@@ -1,0 +1,74 @@
+#!/bin/zsh
+# Makes the game as it goes to Steam, on a Mac:
+#
+#   tools/pack.sh          the full game, in target/pack/mac
+#   tools/pack.sh demo     the demo, in target/pack/demo-mac
+#
+# To sign it with your own certificate, which other Macs ask for, give its name:
+#
+#   SIGN="Developer ID Application: ..." tools/pack.sh
+#
+# and to have Apple check it too, the name of a profile that you made once with
+# `xcrun notarytool store-credentials`:
+#
+#   SIGN="..." NOTARY=profile tools/pack.sh
+set -e
+cd ${0:A:h}/..
+features=steam; name=TrackGame; id=dev.eklab.trackgame; to=target/pack/mac
+if [[ $1 == demo ]]; then features=steam,demo; name="TrackGame Demo"; id=$id.demo; to=target/pack/demo-mac; fi
+version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+export MACOSX_DEPLOYMENT_TARGET=12.0
+
+# One program for both kinds of Mac, if Rust is set up for both.
+programs=(); library=
+for t in aarch64-apple-darwin x86_64-apple-darwin; do
+  if ! rustup target list --installed | grep -q $t; then echo "Without $t: rustup target add $t"; continue; fi
+  cargo build --release --locked -p trackgame --features $features --target $t --target-dir target/steam
+  programs+=target/steam/$t/release/trackgame
+  # Where Cargo puts it depends on its version.
+  library=$(find target/steam/$t/release/build -name libsteam_api.dylib | head -1)
+done
+
+app="$to/$name.app"
+rm -rf $to
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+lipo -create $programs -output "$app/Contents/MacOS/trackgame"
+strip -x "$app/Contents/MacOS/trackgame"
+cp $library "$app/Contents/MacOS/"
+icons=$(mktemp -d)/icon.iconset; mkdir -p $icons
+for s in 16 32 128 256 512; do
+  sips -z $s $s tools/icon.png --out $icons/icon_${s}x$s.png > /dev/null
+  sips -z $((s * 2)) $((s * 2)) tools/icon.png --out $icons/icon_${s}x$s@2x.png > /dev/null
+done
+iconutil -c icns $icons -o "$app/Contents/Resources/icon.icns"
+cat > "$app/Contents/Info.plist" <<END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleName</key><string>$name</string>
+<key>CFBundleIdentifier</key><string>$id</string>
+<key>CFBundleExecutable</key><string>trackgame</string>
+<key>CFBundleIconFile</key><string>icon</string>
+<key>CFBundlePackageType</key><string>APPL</string>
+<key>CFBundleShortVersionString</key><string>$version</string>
+<key>CFBundleVersion</key><string>$version</string>
+<key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.simulation-games</string>
+<key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+END
+
+# Without a name, only this Mac trusts it. Steam's overlay needs the rights in
+# the file.
+sign=(codesign --force --options runtime --sign ${SIGN:--})
+[[ -n $SIGN ]] && sign+=--timestamp
+$sign "$app/Contents/MacOS/libsteam_api.dylib"
+$sign --entitlements tools/steam/rights.plist "$app"
+codesign --verify --deep --strict "$app"
+if [[ -n $NOTARY ]]; then
+  ditto -c -k --keepParent "$app" $to/check.zip
+  xcrun notarytool submit $to/check.zip --keychain-profile $NOTARY --wait
+  xcrun stapler staple "$app"
+  rm $to/check.zip
+fi
+echo "$app, for $(lipo -archs "$app/Contents/MacOS/trackgame")"

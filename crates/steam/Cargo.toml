@@ -1,0 +1,12 @@
+[package]
+name = "steam"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[features]
+# Talks to Steam. Without it, nothing of Steam is built or needed.
+real = ["dep:steamworks"]
+
+[dependencies]
+steamworks = { version = "=0.13.1", optional = true }

@@ -1,0 +1,46 @@
+# Only a controller: a click on the example, a train, a ride, a seat, out again,
+# a piece laid and taken back, and the view turned and zoomed.
+wait 1
+on Lay an example circuit
+pad A
+wait 0.5
+expect pieces 18
+# The left stick moves the pointer out of the toolbox.
+stick left 1 0 0.8
+pad View
+wait 1
+expect trains 1
+pad Y
+wait 0.5
+expect riding
+stick right 0.7 0.2 0.6
+shot target/play/pad-1-ride.png
+pad X
+pad B
+wait 0.5
+expect sky
+stick right 0.6 -0.3 0.6
+pad RT down
+wait 0.5
+pad RT up
+pad Left
+wait 0.3
+expect pieces 18
+expect trains 0
+pad Left
+wait 0.3
+expect pieces 0
+pad Right
+wait 0.3
+expect pieces 18
+# To the edge, and on.
+stick left 0 -1 1.5
+wait 0.3
+shot target/play/pad-2-edge.png
+pad Menu
+wait 0.4
+on Mute
+pad A
+wait 0.3
+shot target/play/pad-3-settings.png
+pad Menu

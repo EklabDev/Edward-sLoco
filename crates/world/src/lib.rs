@@ -12,7 +12,7 @@ pub mod save;
 mod stroke;
 
 pub use build::{Design, Prop, Thing, What};
-pub use city::{City, MOST_CARS, Command, Laid, On, Put, Stock, Survey};
+pub use city::{limit, City, MOST_CARS, Command, Laid, On, Put, Stock, Survey};
 pub use clip::{Blueprint, Clip};
 pub use ground::{Ground, Wish};
 pub use land::{Dab, Land, Paint, Way};

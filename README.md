@@ -1,6 +1,6 @@
 # TrackGame
 
-A 3D sandbox where you shape land, lay track and road, build a town, and ride through it. See [PLAN.md](PLAN.md) for the plan and its stages. Stages 1 to 6 are done: shape land and water, build track, roads and roller coasters with a toolbox and a track editor, put up houses and change them part by part, copy, paste, undo, save, and ride through it by day or night in a train, a car or a roller coaster.
+A 3D sandbox where you shape land, lay track and road, build a town, and ride through it. See [PLAN.md](PLAN.md) for the plan and its stages. Stages 1 to 6 are done, and stage 7 (Steam) is built but not yet tried with Steam: shape land and water, build track, roads and roller coasters with a toolbox and a track editor, put up houses and change them part by part, copy, paste, undo, save, and ride through it by day or night in a train, a car or a roller coaster.
 
 The game shows the first steps when it opens on an empty map: how to build a roller coaster with a loop, and ride it. They are also in the window "Cities".
 
@@ -30,6 +30,15 @@ GitHub checks macOS on every push. The Windows check is slow and only runs when 
 gh workflow run check.yml
 ```
 
+## For Steam
+
+```bash
+tools/pack.sh         # the full game as an app, in target/pack/mac
+tools/pack.sh demo    # the demo, in target/pack/demo-mac
+```
+
+The Windows folder comes from GitHub, when you start it: `gh workflow run package.yml`. What has to be entered on Steam's site, and how to upload, is in [tools/steam/README.md](tools/steam/README.md). `cargo run` is without Steam, and `cargo run --features steam` with it. Everything but sharing works without Steam too.
+
 ## Controls
 
 | | |
@@ -58,10 +67,14 @@ gh workflow run check.yml
 | Close the gap | C |
 | Train | T puts it on the track or away, Space stops it. There can be one on every separate track |
 | Time of day | The slider in the toolbox. With "Passes", time goes on by itself |
-| Sound | How loud it is, in the window "Cities". M turns it off and on |
+| Settings | In the toolbox: full screen, shadows, size of the panels, sound, mouse, and your achievements. M turns the sound off and on |
+| Share | With Steam: Cities, then Share beside a saved city or a blueprint. What you subscribed to in the Workshop is in the same list, and in the toolbox |
+| Delete | Cities, then Delete. The file goes into the folder `deleted`, so it is not lost |
 | Ride | Click the train or a car, or F. Drag to look around, V for the next seat or car, Esc to get out |
 
 On Windows and Linux, use Ctrl instead of Cmd.
+
+With a controller, the left stick moves a pointer over the screen, the right one turns the view, and A clicks. All buttons are listed in the settings. Names need a keyboard, but without one the game makes them up.
 
 Cities, blueprints and settings are in `~/Library/Application Support/TrackGame` on a Mac, in `%APPDATA%\TrackGame` on Windows, and in `~/.local/share/TrackGame` on Linux.
 
@@ -73,5 +86,6 @@ Cities, blueprints and settings are in `~/Library/Application Support/TrackGame`
 | `crates/sim` | Trains that move along the track, roller coasters that roll by their weight, and cars that find their way on the roads |
 | `crates/world` | The land, what stands on it, how track shapes it and every change of it, and the scale between track (mm, z up) and world (m, y up) |
 | `crates/game` | The Bevy app. All sounds are made in `sound.rs`, there are no sound files |
+| `crates/steam` | Achievements and the Workshop. Only built with the feature `steam`; a folder stands in for it in scripts |
 
-Only `game` knows about graphics. `steam` from the plan is added when there is something to put in it.
+Only `game` knows about graphics.

@@ -3,7 +3,7 @@
 use crate::{Step, Town};
 use bevy::asset::RenderAssetUsages;
 use bevy::camera::visibility::VisibilityRange;
-use bevy::light::{CascadeShadowConfigBuilder, NotShadowCaster};
+use bevy::light::NotShadowCaster;
 use bevy::mesh::{Indices, PrimitiveTopology};
 use bevy::prelude::*;
 use bevy::tasks::ComputeTaskPool;
@@ -50,7 +50,7 @@ fn setup(mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>, mut materials
     commands.spawn((
         Name::new("Sun"),
         DirectionalLight { illuminance: 9000.0, shadow_maps_enabled: true, ..default() },
-        CascadeShadowConfigBuilder { first_cascade_far_bound: 40.0, maximum_distance: 900.0, ..default() }.build(),
+        crate::display::shadows(2).build(),
         Transform::from_xyz(0.6, 1.0, 0.4).looking_at(Vec3::ZERO, Vec3::Y),
     ));
 }

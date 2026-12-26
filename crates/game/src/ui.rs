@@ -3,6 +3,7 @@
 use crate::camera::View;
 use crate::files::{Folder, Shelf, proper};
 use crate::kit::{self, Group, Kit, Lines};
+use crate::pad::{Pad, words};
 use crate::lay::{Lay, RADIUS, Stroke, Tool};
 use crate::site::{self, Site, Work};
 use crate::rails::Survey;
@@ -44,6 +45,7 @@ struct Memory {
     /// The window with the cities.
     cities: bool,
     list: Vec<String>,
+    prints: Vec<String>,
     name: String,
     print: String,
     /// Something that would lose or replace a city, until it is confirmed.
@@ -63,7 +65,9 @@ struct Seen<'w> {
     clock: Res<'w, crate::sky::Clock>,
     settings: Res<'w, crate::files::Settings>,
     steps: Res<'w, Steps>,
+    shop: Res<'w, crate::shop::Shop>,
     pointer: Res<'w, Pointer>,
+    pad: Res<'w, Pad>,
     time: Res<'w, Time<Real>>,
 }
 
@@ -115,6 +119,9 @@ impl Hand<'_> {
 fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard: ResMut<Yard>, mut site: ResMut<Site>, mut ask: MessageWriter<Ask>, mut memory: Local<Memory>, mut marks: ResMut<Marks>) -> Result {
     let ctx = contexts.ctx_mut()?;
     marks.at.clear();
+    if seen.shop.hides() {
+        return Ok(());
+    }
     let wanted = marks.wanted.clone().unwrap_or_default();
     ctx.data_mut(|d| d.insert_temp(egui::Id::new("wanted"), wanted));
     let hint = seen.steps.on.then(|| seen.steps.text(&lay).2).flatten();
@@ -134,16 +141,16 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
         drives(ctx, id, seat, &seen.streets, &mut hand);
     } else {
         toolbox(ctx, memory, &seen, &mut lay, &mut yard, &mut hand);
-        editor(ctx, memory, town, &mut lay, &mut hand);
-        things(ctx, memory, town, &lay, &mut hand);
-        building(ctx, memory, town, &lay, &mut site, &mut hand);
+        editor(ctx, memory, town, &seen.kit, &mut lay, &mut hand);
+        things(ctx, memory, town, &seen.kit, &lay, &mut hand);
+        building(ctx, memory, town, &seen.kit, &lay, &mut site, &mut hand);
         if lay.tool == Tool::Land {
             land(ctx, memory, town, &mut lay, &mut hand);
         }
         if memory.cities {
             cities(ctx, memory, &seen, &mut hand);
         }
-        help(ctx, &lay);
+        help(ctx, &lay, seen.pad.on);
         let notes = &seen.survey.notes;
         if !notes.is_empty() {
             egui::Window::new("Good to know").anchor(Align2::RIGHT_BOTTOM, [-12.0, -12.0]).resizable(false).default_width(260.0).show(ctx, |ui| {
@@ -160,13 +167,16 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
             });
         }
         if let Some(r) = lay.frame(&seen.pointer) {
-            let r = egui::Rect::from_min_max([r.min.x, r.min.y].into(), [r.max.x, r.max.y].into());
+            let r = egui::Rect::from_min_max([r.min.x / ctx.zoom_factor(), r.min.y / ctx.zoom_factor()].into(), [r.max.x / ctx.zoom_factor(), r.max.y / ctx.zoom_factor()].into());
             let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Background, egui::Id::new("frame")));
             p.rect(r, 2.0, Color32::from_rgba_unmultiplied(255, 205, 60, 30), egui::Stroke::new(1.5, Color32::from_rgb(255, 205, 60)), egui::StrokeKind::Middle);
         }
     }
+    if seen.settings.open {
+        settings(ctx, &seen, &mut hand);
+    }
     if seen.steps.on {
-        first(ctx, &seen.steps, &lay, &mut hand);
+        first(ctx, &seen, &lay, &mut hand);
     }
     sure(ctx, memory, &mut hand);
     if let Some(n) = town.news.as_ref().filter(|n| seen.time.elapsed_secs() - n.since < NEWS) {
@@ -177,13 +187,25 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
     for (name, at) in ctx.data_mut(|d| d.remove_temp::<Vec<(String, egui::Pos2)>>(egui::Id::new("marks"))).unwrap_or_default() {
         hand.marks.at.insert(name, Vec2::new(at.x, at.y));
     }
+    // The panels count in their own points, and scripts in those of the window.
+    let k = ctx.zoom_factor();
+    hand.marks.at.values_mut().for_each(|p| *p *= k);
+    ctx.set_zoom_factor(seen.settings.scale);
+    if seen.pad.on {
+        // Its pointer: the one of the mouse stays where the mouse is.
+        let at = egui::pos2(seen.pad.at.x / k, seen.pad.at.y / k);
+        let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Debug, egui::Id::new("pointer")));
+        p.circle(at, 9.0, Color32::from_rgba_unmultiplied(255, 255, 255, 40), egui::Stroke::new(4.0, Color32::from_black_alpha(150)));
+        p.circle_stroke(at, 9.0, egui::Stroke::new(2.0, Color32::WHITE));
+        p.circle_filled(at, 2.0, Color32::WHITE);
+    }
     ask.write_batch(hand.asked);
     Ok(())
 }
 
-fn help(ctx: &egui::Context, lay: &Lay) {
+fn help(ctx: &egui::Context, lay: &Lay, pad: bool) {
     egui::Window::new("Help").anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).title_bar(false).resizable(false).show(ctx, |ui| {
-        ui.label(match lay.tool {
+        ui.label(words(match lay.tool {
             Tool::Select if lay.chosen.is_empty() => "Click something to choose it, or a train or a car to ride in it. Shift and drag draws a frame.",
             Tool::Select => "Drag to move it. R: turn. L: everything connected. Shift and click: one more or less.",
             Tool::Draw if lay.is_road() => "Hold the mouse button and draw a road. Begin or finish at an arrow to join one there.",
@@ -194,13 +216,14 @@ fn help(ctx: &egui::Context, lay: &Lay) {
             Tool::Land => "Hold the mouse button to shape the land. [ and ]: smaller and larger brush. Esc: done.",
             Tool::Piece if lay.end.is_some() => "Click or press Enter to lay the blue piece. R: use its next end. N: begin somewhere else.",
             Tool::Piece => "Click where the track should begin. R: turn it.",
-        });
-        ui.label(RichText::new("Move: WASD   Turn: right button or Q, E   Zoom: scroll").weak());
+        }, pad));
+        ui.label(RichText::new(if pad { "Move: edge of the window   Turn: right stick   Zoom: triggers   All buttons: Menu" } else { "Move: WASD   Turn: right button or Q, E   Zoom: scroll" }).weak());
     });
 }
 
 /// The window with the first steps.
-fn first(ctx: &egui::Context, steps: &Steps, lay: &Lay, hand: &mut Hand) {
+fn first(ctx: &egui::Context, seen: &Seen, lay: &Lay, hand: &mut Hand) {
+    let steps = &*seen.steps;
     let (title, text, _) = steps.text(lay);
     egui::Window::new("First steps").default_pos([(ctx.content_rect().right() - 330.0).min(300.0), 64.0]).collapsible(false).resizable(false).default_width(300.0).show(ctx, |ui| {
         let done = steps.at >= steps::COUNT;
@@ -210,7 +233,7 @@ fn first(ctx: &egui::Context, steps: &Steps, lay: &Lay, hand: &mut Hand) {
                 ui.label(RichText::new(format!("{} of {}", steps.at + 1, steps::COUNT)).weak());
             }
         });
-        ui.label(RichText::new(text).size(14.0));
+        ui.label(RichText::new(words(text, seen.pad.on)).size(14.0));
         ui.add(egui::ProgressBar::new(steps.at as f32 / steps::COUNT as f32).desired_height(6.0));
         hand.ask(ui, true, if done { "Go on by myself" } else { "I know this already" }, "They are still in the window with the cities", Ask::Steps(false));
     });
@@ -240,9 +263,14 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
     let mut open = true;
     egui::Window::new("Cities").open(&mut open).collapsible(false).resizable(false).default_pos([300.0, 60.0]).default_width(280.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
-            let r = ui.add(egui::TextEdit::singleline(&mut memory.name).hint_text("Name of this city").desired_width(170.0));
+            // Without a keyboard, it still gets a name.
+            let free = free("City", |n| memory.list.iter().any(|l| l == n));
+            let r = ui.add(egui::TextEdit::singleline(&mut memory.name).hint_text(&free).desired_width(170.0));
             hand.mark("Name", &r);
-            if hand.button(ui, !memory.name.trim().is_empty(), "Save", "") {
+            if hand.button(ui, true, "Save", "") {
+                if memory.name.trim().is_empty() {
+                    memory.name = free;
+                }
                 let ask = Ask::Save(memory.name.clone());
                 // Another city with this name is not replaced without a question.
                 let other = proper(&memory.name).is_ok_and(|n| n != town.name && seen.folder.has(Shelf::Cities, &n));
@@ -266,39 +294,164 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
         ui.horizontal(|ui| {
             ui.label("New city:");
             for (name, size) in [("Small", 500.0), ("Usual", 1000.0), ("Large", 2000.0)] {
-                if hand.button(ui, true, name, &format!("{size} m wide")) {
+                if hand.button(ui, !crate::DEMO || size <= crate::DEMO_MAP, name, &format!("{size} m wide")) {
                     leave(hand, Ask::New(size), &mut memory.cities);
                 }
             }
         });
         ui.separator();
-        ui.horizontal(|ui| {
-            ui.label("Sound");
-            let was = if seen.settings.mute { 0.0 } else { seen.settings.volume * 100.0 };
-            let mut now = was;
-            let r = ui.add(egui::Slider::new(&mut now, 0.0..=100.0).step_by(5.0).suffix(" %"));
-            hand.mark("Sound", &r);
-            if r.changed() {
-                hand.asked.push(Ask::Volume(now / 100.0));
-            }
-            hand.ask(ui, true, if seen.settings.mute { "Unmute" } else { "Mute" }, "Key M", Ask::Mute);
-        });
         hand.ask(ui, !seen.steps.on, "Show the first steps", "How to build a roller coaster with a loop", Ask::Steps(true));
         ui.separator();
         if memory.list.is_empty() {
             ui.label("No cities were saved yet.");
         }
-        egui::ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+        let mut sure = None;
+        let shares = !crate::DEMO && seen.shop.steam.is_some();
+        egui::ScrollArea::vertical().max_height((ctx.content_rect().height() - 330.0).clamp(120.0, 320.0)).show(ui, |ui| {
             for name in &memory.list {
-                let r = ui.add_sized([260.0, 22.0], egui::Button::new(name));
-                hand.mark(&format!("Open {name}"), &r);
+                ui.horizontal(|ui| {
+                    let r = ui.add_sized([if shares { 160.0 } else { 210.0 }, 22.0], egui::Button::new(name).truncate());
+                    hand.mark(&format!("Open {name}"), &r);
+                    if r.clicked() {
+                        leave(hand, Ask::Load(name.clone()), &mut memory.cities);
+                    }
+                    if shares && proper(name).is_ok() {
+                        let r = ui.add_enabled(*name == town.name && !changed, egui::Button::new("Share")).on_hover_text("Into the Steam Workshop").on_disabled_hover_text("Open it first, and save what you changed: its picture is what you see now");
+                        hand.mark(&format!("Share {name}"), &r);
+                        if r.clicked() {
+                            sure = Some(share(Shelf::Cities, name));
+                        }
+                    }
+                    if discard(ui, name, hand) {
+                        sure = Some((format!("Delete the city \"{name}\"?"), Ask::Discard(Shelf::Cities, name.clone())));
+                    }
+                });
+            }
+            for (name, path) in &seen.shop.cities {
+                let r = ui.add_sized([260.0, 22.0], egui::Button::new(format!("{name} (Workshop)")).truncate());
+                hand.mark(&format!("Visit {name}"), &r);
                 if r.clicked() {
-                    leave(hand, Ask::Load(name.clone()), &mut memory.cities);
+                    leave(hand, Ask::Visit(path.clone()), &mut memory.cities);
                 }
             }
+            let prints = &memory.prints;
+            if !prints.is_empty() {
+                egui::CollapsingHeader::new("My blueprints").show(ui, |ui| {
+                    for name in prints {
+                        ui.horizontal(|ui| {
+                            ui.add_sized([if shares { 145.0 } else { 195.0 }, 22.0], egui::Label::new(name).truncate());
+                            if shares && ui.button("Share").on_hover_text("Into the Steam Workshop").clicked() {
+                                sure = Some(share(Shelf::Blueprints, name));
+                            }
+                            if discard(ui, name, hand) {
+                                sure = Some((format!("Delete the blueprint \"{name}\"?"), Ask::Discard(Shelf::Blueprints, name.clone())));
+                            }
+                        });
+                    }
+                });
+            }
         });
+        if sure.is_some() {
+            memory.sure = sure;
+        }
     });
     memory.cities &= open;
+}
+
+/// The first name with a number that is not taken.
+fn free(what: &str, taken: impl Fn(&str) -> bool) -> String {
+    (1..).map(|n| format!("{what} {n}")).find(|n| !taken(n)).unwrap()
+}
+
+fn share(shelf: Shelf, name: &str) -> (String, Ask) {
+    (format!("Share \"{name}\" in the Steam Workshop? Everybody can see it there. Its picture is what you see now, without the panels."), Ask::Share(shelf, name.into()))
+}
+
+fn discard(ui: &mut egui::Ui, name: &str, hand: &mut Hand) -> bool {
+    let r = ui.button("Delete");
+    hand.mark(&format!("Delete {name}"), &r);
+    r.clicked()
+}
+
+/// What the player likes, in every city.
+fn settings(ctx: &egui::Context, seen: &Seen, hand: &mut Hand) {
+    let mut now = seen.settings.clone();
+    let mut open = true;
+    let high = ctx.content_rect().height();
+    egui::Window::new("Settings").open(&mut open).collapsible(false).resizable(false).default_pos([300.0, 60.0]).default_width(330.0).show(ctx, |ui| {
+        egui::ScrollArea::vertical().max_height((high - 150.0).max(200.0)).show(ui, |ui| {
+            let mut tick = |ui: &mut egui::Ui, on: &mut bool, name: &str| {
+                let r = ui.checkbox(on, name);
+                hand.mark(name, &r);
+            };
+            ui.strong("Picture");
+            ui.horizontal(|ui| {
+                tick(ui, &mut now.full, "Full screen");
+                tick(ui, &mut now.vsync, "In step with the screen");
+            });
+            tick(ui, &mut now.smooth, "Smooth edges");
+            ui.horizontal(|ui| {
+                ui.label("Shadows");
+                for (i, name) in crate::display::SHADOWS.iter().enumerate() {
+                    let r = ui.selectable_value(&mut now.shadows, i, *name);
+                    mark(ui, format!("Shadows {name}"), &r);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Size of the panels");
+                // Not while it is dragged: the slider would run away from the mouse.
+                for k in [0.8, 1.0, 1.2, 1.4, 1.6] {
+                    let name = format!("{:.0} %", k * 100.0);
+                    let r = ui.selectable_value(&mut now.scale, k, &name);
+                    mark(ui, name, &r);
+                }
+            });
+            ui.separator();
+            ui.strong("Sound");
+            ui.horizontal(|ui| {
+                ui.label("Loudness");
+                let mut loud = now.volume * 100.0;
+                let r = ui.add(egui::Slider::new(&mut loud, 0.0..=100.0).step_by(5.0).suffix(" %"));
+                mark(ui, "Loudness".into(), &r);
+                if r.changed() {
+                    (now.volume, now.mute) = (loud / 100.0, false);
+                }
+                tick(ui, &mut now.mute, "Mute");
+            });
+            ui.separator();
+            ui.strong("Mouse and controller");
+            ui.horizontal(|ui| {
+                ui.label("Turning");
+                let mut k = now.turn * 100.0;
+                if ui.add(egui::Slider::new(&mut k, 20.0..=300.0).step_by(10.0).suffix(" %")).changed() {
+                    now.turn = k / 100.0;
+                }
+            });
+            tick(ui, &mut now.flip, "Up and down the other way");
+            let r = egui::CollapsingHeader::new(format!("Achievements: {} of {}", now.won.len(), crate::awards::ALL.len())).id_salt("won").show(ui, |ui| {
+                for (id, title, text) in crate::awards::ALL {
+                    let won = now.won.contains(id);
+                    ui.label(if won { RichText::new(title).strong().color(Color32::from_rgb(255, 205, 60)) } else { RichText::new(title) });
+                    ui.label(RichText::new(text).weak());
+                }
+            });
+            mark(ui, "Achievements".into(), &r.header_response);
+            egui::CollapsingHeader::new("Buttons of a controller").default_open(seen.pad.on).show(ui, |ui| {
+                egui::Grid::new("pad").num_columns(2).show(ui, |ui| {
+                    for (a, b) in crate::pad::HELP {
+                        ui.label(a);
+                        ui.label(RichText::new(b).weak());
+                        ui.end_row();
+                    }
+                });
+            });
+        });
+    });
+    // It is closed with the cross too.
+    now.open &= open;
+    if now != *seen.settings {
+        hand.asked.push(Ask::Set(now));
+    }
 }
 
 /// The brushes, and the water.
@@ -383,13 +536,19 @@ fn picture(ui: &mut egui::Ui, name: &str, lines: &Lines, on: bool) -> egui::Resp
 fn toolbox(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, lay: &mut Lay, yard: &mut Yard, hand: &mut Hand) {
     let town = &seen.town;
     let high = ctx.content_rect().height();
-    egui::Window::new("Toolbox").anchor(Align2::LEFT_TOP, [12.0, 12.0]).collapsible(false).resizable(false).default_width(236.0).show(ctx, |ui| {
+    egui::Window::new(if crate::DEMO { "Toolbox of the demo" } else { "Toolbox" }).anchor(Align2::LEFT_TOP, [12.0, 12.0]).collapsible(false).resizable(false).default_width(236.0).show(ctx, |ui| {
         ui.horizontal(|ui| {
             if hand.button(ui, true, "Cities", "Save, open, or begin a new one") {
                 memory.cities = !memory.cities;
                 memory.list = seen.folder.list(Shelf::Cities);
+                memory.prints = seen.folder.list(Shelf::Blueprints);
                 memory.name.clone_from(&town.name);
             }
+            if hand.button(ui, true, "Settings", "Picture, sound and controls") {
+                hand.asked.push(Ask::Set(crate::files::Settings { open: !seen.settings.open, ..seen.settings.clone() }));
+            }
+        });
+        ui.horizontal(|ui| {
             hand.ask(ui, town.city.can_undo(), "Undo", "Cmd Z", Ask::Undo);
             hand.ask(ui, town.city.can_redo(), "Redo", "Shift Cmd Z", Ask::Redo);
             hand.ask(ui, lay.clip.is_some(), "Paste", "Cmd V", Ask::Paste);
@@ -420,7 +579,7 @@ fn toolbox(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, lay: &mut Lay,
         hand.mark("Search", &r);
         let find = memory.search.trim().to_lowercase();
         let fits = |name: &str| name.to_lowercase().contains(&find);
-        egui::ScrollArea::vertical().max_height((high - 325.0).max(150.0)).auto_shrink([false, true]).show(ui, |ui| {
+        egui::ScrollArea::vertical().max_height((high - 352.0).max(150.0)).auto_shrink([false, true]).show(ui, |ui| {
             ui.set_width(222.0);
             ui.spacing_mut().item_spacing = egui::vec2(5.0, 5.0);
             let mut any = false;
@@ -928,7 +1087,7 @@ fn colors(ui: &mut egui::Ui, own: &mut Own, f: &Fields, parts: [&str; 3]) {
 }
 
 /// The window for what is chosen, or for what is about to be laid.
-fn editor(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &mut Lay, hand: &mut Hand) {
+fn editor(ctx: &egui::Context, memory: &mut Memory, town: &Town, kit: &Kit, lay: &mut Lay, hand: &mut Hand) {
     let track = town.city.track();
     let (base, unit) = (&track.fields, track.unit);
     let leans = |k: &Kind| matches!(k, Kind::Straight { .. } | Kind::Curve { .. } | Kind::Helix { .. } | Kind::Bridge { .. } | Kind::Path { closed: false, .. } | Kind::Link { .. });
@@ -999,7 +1158,7 @@ fn editor(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &mut Lay, 
                         hand.ask(ui, true, "Lay more like it", "", Ask::Like(first.id));
                     }
                 });
-                keep(ui, memory, hand);
+                keep(ui, memory, kit, hand);
             }
         });
     });
@@ -1013,11 +1172,14 @@ fn copies(ui: &mut egui::Ui, hand: &mut Hand) {
     hand.ask(ui, true, "Remove", "Delete", Ask::Remove);
 }
 
-fn keep(ui: &mut egui::Ui, memory: &mut Memory, hand: &mut Hand) {
+fn keep(ui: &mut egui::Ui, memory: &mut Memory, kit: &Kit, hand: &mut Hand) {
     ui.horizontal(|ui| {
         let r = ui.add(egui::TextEdit::singleline(&mut memory.print).hint_text("Name of a blueprint").desired_width(150.0));
         hand.mark("Blueprint", &r);
-        if hand.button(ui, !memory.print.trim().is_empty(), "Keep", "Puts a copy into your toolbox") {
+        if hand.button(ui, true, "Keep", "Puts a copy into your toolbox") {
+            if memory.print.trim().is_empty() {
+                memory.print = free("Blueprint", |n| kit.prints.iter().any(|p| p.name == n));
+            }
             hand.asked.push(Ask::Keep(std::mem::take(&mut memory.print)));
         }
     });
@@ -1025,7 +1187,7 @@ fn keep(ui: &mut egui::Ui, memory: &mut Memory, hand: &mut Hand) {
 
 /// The window for buildings, trees and the like that are chosen. With track
 /// among them, the track editor has the same buttons.
-fn things(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &Lay, hand: &mut Hand) {
+fn things(ctx: &egui::Context, memory: &mut Memory, town: &Town, kit: &Kit, lay: &Lay, hand: &mut Hand) {
     let chosen: Vec<&Thing> = lay.chosen.iter().filter_map(|id| town.city.things().get(id)).collect();
     if chosen.is_empty() || chosen.len() < lay.chosen.len() {
         return;
@@ -1038,7 +1200,7 @@ fn things(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &Lay, hand
         }
         ui.separator();
         ui.horizontal_wrapped(|ui| copies(ui, hand));
-        keep(ui, memory, hand);
+        keep(ui, memory, kit, hand);
     });
 }
 
@@ -1062,7 +1224,7 @@ fn paints(ui: &mut egui::Ui, label: &str, now: &mut u8) {
 }
 
 /// The building editor.
-fn building(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &Lay, site: &mut Site, hand: &mut Hand) {
+fn building(ctx: &egui::Context, memory: &mut Memory, town: &Town, kit: &Kit, lay: &Lay, site: &mut Site, hand: &mut Hand) {
     let Some((t, d)) = site::open(town, lay) else { return };
     egui::Window::new("Building editor").default_pos([ctx.content_rect().right() - 312.0, 12.0]).default_width(290.0).resizable(false).show(ctx, |ui| {
         let mut name = d.name.clone();
@@ -1120,7 +1282,7 @@ fn building(ctx: &egui::Context, memory: &mut Memory, town: &Town, lay: &Lay, si
             let r = ui.checkbox(&mut site.all, format!("Change all {} that look the same", same.len()));
             hand.mark("Change all", &r);
         }
-        keep(ui, memory, hand);
+        keep(ui, memory, kit, hand);
         hand.ask(ui, true, "Done", "Esc", Ask::Tool(Tool::Select));
     });
 }

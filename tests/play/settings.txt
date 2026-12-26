@@ -1,0 +1,46 @@
+# The settings, and larger panels, where buttons are still where they are seen.
+wait 1
+on Lay an example circuit
+click
+wait 0.3
+on Settings
+click
+wait 0.4
+on Shadows Off
+click
+on Smooth edges
+click
+wait 0.3
+shot target/play/settings-1.png
+on 140 %
+click
+wait 0.5
+on Shadows Near
+click
+on Smooth edges
+click
+on Settings
+click
+wait 0.4
+shot target/play/settings-2-large.png
+on Undo
+click
+wait 0.3
+expect pieces 0
+on Redo
+click
+wait 0.3
+expect pieces 18
+on Settings
+click
+wait 0.3
+on 80 %
+click
+wait 0.4
+shot target/play/settings-3-small.png
+on Settings
+click
+on Undo
+click
+wait 0.3
+expect pieces 0

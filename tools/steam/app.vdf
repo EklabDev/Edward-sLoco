@@ -1,0 +1,12 @@
+"AppBuild"
+{
+	"AppID" "APP_NUMBER"
+	"Desc" "TrackGame"
+	"ContentRoot" "../../target/pack"
+	"BuildOutput" "../../target/pack/steam-log"
+	"Depots"
+	{
+		"DEPOT_NUMBER_MAC" "depot-mac.vdf"
+		"DEPOT_NUMBER_WINDOWS" "depot-windows.vdf"
+	}
+}

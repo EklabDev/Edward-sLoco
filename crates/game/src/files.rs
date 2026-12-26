@@ -39,26 +39,58 @@ impl Default for Folder {
     }
 }
 
+/// How small and how large the panels can be.
+pub const SCALES: [f32; 2] = [0.8, 1.6];
+
 /// What the player likes, in every city.
 #[derive(Resource, Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub volume: f32,
     pub mute: bool,
+    /// The whole screen, and in step with it.
+    pub full: bool,
+    pub vsync: bool,
+    /// How many shadows there are, from 0 to 2, and whether edges are smooth.
+    pub shadows: usize,
+    pub smooth: bool,
+    /// How large the panels are.
+    pub scale: f32,
+    /// How fast the view turns, and whether up and down are the other way.
+    pub turn: f32,
+    pub flip: bool,
     /// The player knows the first steps, or does not want to see them.
     pub learnt: bool,
+    /// The achievements that were earned.
+    pub won: std::collections::BTreeSet<String>,
+    /// What was shared, and its number in the Workshop.
+    pub shared: std::collections::BTreeMap<String, u64>,
     /// Scripts play without a sound.
     #[serde(skip)]
     pub silent: bool,
+    /// The window with the settings is open.
+    #[serde(skip)]
+    pub open: bool,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 0.7, mute: false, learnt: false, silent: false }
+        Self { volume: 0.7, mute: false, full: false, vsync: true, shadows: 2, smooth: true, scale: 1.0, turn: 1.0, flip: false, learnt: false, won: default(), shared: default(), silent: false, open: false }
     }
 }
 
 impl Settings {
+    /// The same, without anything that makes no sense. The file can be changed
+    /// by hand, or be from another version.
+    fn sound(mut self) -> Self {
+        let within = |v: f32, low, high, usual| if v.is_finite() { v.clamp(low, high) } else { usual };
+        self.volume = within(self.volume, 0.0, 1.0, 0.7);
+        self.scale = within(self.scale, SCALES[0], SCALES[1], 1.0);
+        self.turn = within(self.turn, 0.2, 3.0, 1.0);
+        self.shadows = self.shadows.min(2);
+        self
+    }
+
     /// How loud everything is.
     pub fn loud(&self) -> f32 {
         if self.mute || self.silent { 0.0 } else { self.volume.clamp(0.0, 1.0) }
@@ -80,15 +112,29 @@ fn keep(settings: Res<Settings>, folder: Res<Folder>, time: Res<Time<Real>>, mut
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Shelf {
     Cities,
     Blueprints,
 }
 
+impl Shelf {
+    /// Its folder.
+    pub fn name(self) -> &'static str {
+        if self == Self::Cities { "cities" } else { "blueprints" }
+    }
+}
+
 impl Folder {
-    fn path(&self, shelf: Shelf, name: &str) -> PathBuf {
-        self.0.join(if shelf == Shelf::Cities { "cities" } else { "blueprints" }).join(format!("{name}.json"))
+    /// Out of sight, but not gone: it stays in a folder of its own.
+    fn discard(&self, shelf: Shelf, name: &str) -> Result<(), String> {
+        let to = self.0.join("deleted").join(shelf.name());
+        let free = (1..).map(|n| to.join(if n == 1 { format!("{name}.json") } else { format!("{name} ({n}).json") })).find(|p| !p.exists()).unwrap();
+        std::fs::create_dir_all(&to).and_then(|_| std::fs::rename(self.path(shelf, name), free)).map_err(|e| format!("\"{name}\" could not be deleted: {e}"))
+    }
+
+    pub fn path(&self, shelf: Shelf, name: &str) -> PathBuf {
+        self.0.join(shelf.name()).join(format!("{name}.json"))
     }
 
     pub fn has(&self, shelf: Shelf, name: &str) -> bool {
@@ -143,7 +189,7 @@ pub fn proper(name: &str) -> Result<String, String> {
 
 fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>, mut settings: ResMut<Settings>) {
     let silent = settings.silent;
-    *settings = std::fs::read_to_string(folder.0.join("settings.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    *settings = std::fs::read_to_string(folder.0.join("settings.json")).ok().and_then(|t| serde_json::from_str::<Settings>(&t).ok()).unwrap_or_default().sound();
     settings.silent = silent;
     for name in folder.list(Shelf::Blueprints) {
         match folder.read(Shelf::Blueprints, &name).and_then(|t| Blueprint::load(&t)) {
@@ -157,7 +203,7 @@ fn start(folder: Res<Folder>, mut kit: ResMut<Kit>, town: Res<Town>, mut setting
 fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder>, mut kit: ResMut<Kit>, mut lay: ResMut<Lay>, mut settings: ResMut<Settings>, time: Res<Time<Real>>) {
     for a in asked.read() {
         match a {
-            Ask::Volume(v) => (settings.volume, settings.mute) = (*v, false),
+            Ask::Set(s) => *settings = s.clone(),
             Ask::Mute => settings.mute = !settings.mute,
             _ => {}
         }
@@ -174,6 +220,22 @@ fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder
                 town.name = proper(name).unwrap_or_default();
                 format!("Opened \"{name}\".")
             }),
+            // Of somebody else. It has no name until it is saved.
+            Ask::Visit(path) => crate::shop::read(path).and_then(|t| City::load(&t)).map(|city| {
+                open(&mut town, &mut lay, city);
+                "Opened. Save it to make it your own.".into()
+            }),
+            Ask::Discard(shelf, name) => folder.discard(*shelf, name).map(|_| {
+                if *shelf == Shelf::Blueprints {
+                    kit.forget(name);
+                } else if town.name == *name {
+                    town.name.clear();
+                    town.saved = u64::MAX;
+                }
+                settings.shared.remove(&format!("{}/{name}", shelf.name()));
+                format!("Deleted \"{name}\".")
+            }),
+            Ask::New(size) if crate::DEMO && *size > crate::DEMO_MAP => Err("The demo has only the small map.".into()),
             Ask::New(size) => Map::new(*size).map(|m| {
                 open(&mut town, &mut lay, City::new(m));
                 "A new city.".into()
@@ -252,6 +314,15 @@ fn auto(mut last: Local<(u64, f32, bool)>, mut task: Local<Option<Task<()>>>, to
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_from_anywhere_make_sense() {
+        let read = |t: &str| serde_json::from_str::<Settings>(t).unwrap().sound();
+        assert_eq!(read("{}"), Settings::default());
+        let s = read(r#"{"volume": 7, "scale": 0.0, "shadows": 99, "turn": -3, "new": 1}"#);
+        assert_eq!((s.volume, s.scale, s.shadows, s.turn), (1.0, SCALES[0], 2, 0.2));
+        assert!(!read(r#"{"open": true}"#).open);
+    }
 
     #[test]
     fn names_are_safe() {

@@ -1,0 +1,70 @@
+# A city is saved and shared, visited as if it came from somebody else, and
+# deleted. A folder stands in for Steam, so nobody else sees it.
+wait 1
+on Lay an example circuit
+click
+wait 0.3
+on Cities
+click
+wait 0.3
+# Without a name, it gets one.
+on Save
+click
+wait 0.3
+expect said Saved "City 1"
+mark
+on Cities
+click
+wait 0.3
+shot target/play/share-1.png
+on Share City 1
+click
+wait 0.3
+expect pieces 18
+on Yes
+click
+wait 1.5
+expect said Achievement: Come and see
+wait 4
+on Cities
+click
+wait 0.3
+on Small
+click
+wait 0.5
+expect pieces 0
+on Cities
+click
+wait 0.3
+shot target/play/share-2.png
+on Visit City 1
+click
+wait 0.5
+expect said Save it to make it your own
+expect pieces 18
+expect same
+on Cities
+click
+wait 0.3
+on Delete City 1
+click
+wait 0.3
+on Yes
+click
+wait 0.3
+expect said Deleted "City 1"
+# A blueprint without a name.
+key Escape
+cmd KeyA
+wait 0.3
+on Keep
+click
+wait 0.3
+expect said "Blueprint 1" is in your toolbox
+on Settings
+click
+wait 0.3
+on Achievements
+click
+wait 0.4
+shot target/play/share-3-won.png

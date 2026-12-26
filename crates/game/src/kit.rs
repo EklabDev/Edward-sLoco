@@ -184,6 +184,10 @@ impl Kit {
     }
 
     /// Adds a blueprint, or puts it in the place of one with the same name.
+    pub fn forget(&mut self, name: &str) {
+        self.prints.retain(|p| p.name != name);
+    }
+
     pub fn keep(&mut self, name: &str, part: Blueprint, like: &Track) {
         let clip = Clip::new(part, like);
         let print = Print { name: name.into(), lines: look(&clip), clip: Arc::new(clip) };

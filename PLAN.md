@@ -1,6 +1,6 @@
 # TrackGame plan
 
-Decisions made 2026-12-25 (section 9). Stages 0 to 6 are built and run on macOS. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
+Decisions made 2026-12-25 (section 9). Stages 0 to 6 are built and run on macOS. Stage 7 is built, and waits for a Steam account to be tried. Windows is set aside for now: its check is started by hand, and the game has not run there yet. "TrackGame" is a working title.
 
 ## 1. The game
 
@@ -151,6 +151,18 @@ Decide after stage 1 whether laying track and riding it is fun. It is the heart 
 **Speed goal, tested from stage 2 on:** 60 fps at 1080p on a mid-range gaming PC with 2,000 track pieces, 1,000 buildings, 200 cars and 20 trains. One test city, made the same way every time by `crates/world/examples/speed.rs`, is measured at every stage with `tests/speed.txt`. Stages 2 and 3: 60 fps with 2,016 track pieces, from stage 3 on with hills, rivers and while shaping the land, on the Mac used for development; not yet measured on a gaming PC. Stage 4: 200 cars take about 1 ms of each frame (10.2 ms with them, 9.3 ms without, 2,256 pieces), measured on the Mac while another program used most of it. Stage 5: with 1,000 buildings and 1,000 trees added, frames usually take 5 to 6 ms on the same busy Mac, in the town and with everything in view. In a test without graphics, 100 cars drive for 30 minutes in a town without one that gets stuck. Stage 6, on the same Mac when it was less busy: 5 ms in the town and with everything in view, 6 ms at night with lamps, windows and headlights, 10 ms while shaping the land. Not measured yet: 20 trains at once, and a gaming PC.
 
 **How stage 6 was checked:** `tests/play/first.txt` does only what the window with the first steps says, and ends with a ride through a loop. No real beginner has tried it yet, and nobody has judged the sounds by ear.
+
+**Stage 7:** settings, controller, achievements, sharing, deleting and the demo are played by `tests/play/settings.txt`, `pad.txt` and `share.txt`, with a folder in place of Steam and controller buttons that the script presses. The packed Mac app plays them too. The demo has room for 120 pieces of track and 40 buildings and trees, on the small map. Cloud needs no code, only settings on Steam's site.
+
+What is left needs you:
+
+| What | Why |
+|---|---|
+| Steam partner account and the fee | Gives the app numbers. Until then nothing has spoken to the real Steam |
+| Enter what `tools/steam/README.md` lists | Achievements, Cloud, Workshop, demo |
+| Apple Developer certificate and notarization | Steam asks for it, and other Macs refuse the app without it |
+| A Windows PC | The game has never run on Windows |
+| A real controller, and a Steam Deck | Only tried with pretended buttons |
 
 ## 7. Publishing on Steam
 

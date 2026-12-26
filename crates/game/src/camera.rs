@@ -1,5 +1,7 @@
 //! Two ways to look at the world: from the sky, and from a seat.
 
+use crate::files::Settings;
+use crate::pad::Pad;
 use crate::streets::{self, Streets};
 use crate::train::{self, Yard};
 use crate::{Ask, Pointer, Step, Town};
@@ -125,7 +127,7 @@ fn along(steps: Res<crate::steps::Steps>, lay: Res<crate::lay::Lay>, town: Res<T
 }
 
 #[allow(clippy::too_many_arguments)]
-fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Pointer>, lay: Res<crate::lay::Lay>, keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButton>>, mut pinch: MessageReader<PinchGesture>, time: Res<Time<Real>>, mut camera: Single<(&Camera, &mut Transform), With<Camera3d>>) {
+fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Pointer>, pad: Res<Pad>, settings: Res<Settings>, lay: Res<crate::lay::Lay>, keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButton>>, mut pinch: MessageReader<PinchGesture>, time: Res<Time<Real>>, mut camera: Single<(&Camera, &mut Transform), With<Camera3d>>) {
     let pinched: f32 = pinch.read().map(|p| p.0).sum();
     if *view != View::Sky {
         return;
@@ -136,11 +138,14 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     let held = |a, b| pointer.keys && (keys.pressed(a) || keys.pressed(b));
     let axis = |a: bool, b: bool| a as i32 as f32 - b as i32 as f32;
     let go = Vec2::new(axis(held(KeyCode::KeyD, KeyCode::ArrowRight), held(KeyCode::KeyA, KeyCode::ArrowLeft)), axis(held(KeyCode::KeyS, KeyCode::ArrowDown), held(KeyCode::KeyW, KeyCode::ArrowUp)));
-    let mut by = go.normalize_or_zero() * aim.far * 0.9 * dt;
+    let mut by = (go.normalize_or_zero() + pad.go) * aim.far * 0.9 * dt;
+    let turn = settings.turn * Vec2::new(1.0, if settings.flip { -1.0 } else { 1.0 });
+    aim.yaw -= pad.turn.x * turn.x * 2.2 * dt;
+    aim.pitch += pad.turn.y * turn.y * 1.4 * dt;
     if pointer.at.is_some() {
         if mouse.pressed(MouseButton::Right) {
-            aim.yaw -= pointer.by.x * 0.006;
-            aim.pitch += pointer.by.y * 0.005;
+            aim.yaw -= pointer.by.x * turn.x * 0.006;
+            aim.pitch += pointer.by.y * turn.y * 0.005;
         } else if mouse.pressed(MouseButton::Middle) || lay.pans() && mouse.pressed(MouseButton::Left) {
             // The ground stays under the mouse, more or less.
             by -= pointer.by * aim.far * 0.0011 * Vec2::new(1.0, 1.0 / aim.pitch.sin().max(0.35));
@@ -182,11 +187,17 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     *camera.1 = place;
 }
 
-pub fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, pointer: Res<Pointer>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
+#[allow(clippy::too_many_arguments)]
+pub fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, pointer: Res<Pointer>, pad: Res<Pad>, settings: Res<Settings>, time: Res<Time<Real>>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
     let (View::Seat { mut yaw, mut pitch, .. } | View::Auto { mut yaw, mut pitch, .. }) = *view else { return };
-    if pointer.at.is_some() && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
-        yaw = (yaw + pointer.by.x * 0.005 + PI).rem_euclid(2.0 * PI) - PI;
-        pitch = (pitch + pointer.by.y * 0.004).clamp(-1.2, 1.2);
+    let mut by = -pad.turn * Vec2::new(2.4, 1.6) * time.delta_secs().min(0.05);
+    if pointer.at.is_some() && !pad.on && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
+        by += pointer.by * Vec2::new(0.005, 0.004);
+    }
+    by *= settings.turn * Vec2::new(1.0, if settings.flip { -1.0 } else { 1.0 });
+    if by != Vec2::ZERO {
+        yaw = (yaw + by.x + PI).rem_euclid(2.0 * PI) - PI;
+        pitch = (pitch + by.y).clamp(-1.2, 1.2);
     }
     let new = match *view {
         // The train may be shorter now.

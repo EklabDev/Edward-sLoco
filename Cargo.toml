@@ -11,10 +11,11 @@ publish = false
 track = { path = "crates/track" }
 world = { path = "crates/world" }
 sim = { path = "crates/sim" }
+steam = { path = "crates/steam" }
 # The version Bevy uses, so that no numbers have to be converted between two of them.
 glam = "0.33"
 # Exact, because every Bevy release changes things. Upgrade only between stages.
-bevy = { version = "=0.20.1", default-features = false, features = ["3d", "ui", "bevy_audio", "wav"] }
+bevy = { version = "=0.20.1", default-features = false, features = ["3d", "ui", "bevy_audio", "wav", "gamepad"] }
 bevy_egui = "=0.43.2"
 
 # A game without optimization is too slow to try, even while developing.
