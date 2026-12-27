@@ -42,14 +42,13 @@ pub enum Group {
 }
 
 impl Group {
-    pub const ALL: [Self; 5] = [Self::Track, Self::Coaster, Self::Roads, Self::Junctions, Self::Special];
     pub fn name(self) -> &'static str {
         match self {
             Self::Track => "Track",
             Self::Coaster => "Roller coaster",
             Self::Roads => "Roads",
             Self::Junctions => "Junctions",
-            Self::Special => "Stations and more",
+            Self::Special => "Stations and trains",
         }
     }
 }
@@ -80,6 +79,15 @@ pub struct Stand {
     pub clip: Arc<Clip>,
     pub lines: Lines,
 }
+
+/// The sections of the toolbox, and the shelves in them.
+pub const TREE: [(&str, &[&str]); 5] = [
+    ("Rails", &["Track", "Junctions", "Stations and trains"]),
+    ("Roller coaster", &[]),
+    ("Roads", &[]),
+    ("Buildings and plants", &SHELVES),
+    ("My blueprints", &[]),
+];
 
 /// The shelves for those.
 pub const SHELVES: [&str; 4] = ["Homes", "More buildings", "Trees and plants", "Street"];
@@ -154,6 +162,8 @@ impl Kit {
             ("Launch", straight(3.0, 0.0), ride("launch")),
             ("Brakes", straight(2.0, 0.0), ride("brakes")),
         ];
+        let shed = |what: &str, length: f64| (Kind::Station { length: Len::Units(length), sides: Sides::Both, platform: 15.0 }, Own::from_iter([("shed".to_string(), what.into())]));
+        let sheds = [("Train factory", shed("factory", 2.0)), ("Train storage", shed("storage", 3.0))];
         let one = |(name, group, kind, own): (&str, Group, Kind, Own)| {
             let mut t = track.clone_empty();
             let high = matches!(kind, Kind::Straight { .. } | Kind::Bridge { .. } | Kind::Loop { .. });
@@ -176,11 +186,20 @@ impl Kit {
         stands.extend(Prop::ALL.map(|p| stand(SHELVES[if p.of_street() || p == Prop::Fountain { 3 } else { 2 }], What::Prop(p))));
         let items = items.into_iter().map(|(n, g, k)| (n, g, k, if g == Group::Roads { road_own() } else { Own::new() }));
         let coaster = coaster.into_iter().map(|(n, k, o)| (n, Group::Coaster, k, o));
-        Self { items: items.chain(coaster).map(one).collect(), stands, prints: vec![] }
+        let sheds = sheds.into_iter().map(|(n, (k, o))| (n, Group::Special, k, o));
+        Self { items: items.chain(sheds).chain(coaster).map(one).collect(), stands, prints: vec![] }
     }
 
     pub fn find(&self, name: &str) -> Option<usize> {
         self.items.iter().position(|i| i.name == name)
+    }
+
+    /// Everything on a shelf: its name, its picture, and what takes it.
+    pub fn shelf(&self, shelf: &str) -> Vec<(&str, &Lines, crate::Ask)> {
+        let items = self.items.iter().enumerate().filter(|(_, i)| i.group.name() == shelf).map(|(k, i)| (i.name.as_str(), &i.lines, crate::Ask::Item(k)));
+        let stands = self.stands.iter().enumerate().filter(|(_, s)| s.shelf == shelf).map(|(k, s)| (s.name.as_str(), &s.lines, crate::Ask::Stand(k)));
+        let prints = self.prints.iter().enumerate().filter(|_| shelf == "My blueprints").map(|(k, p)| (p.name.as_str(), &p.lines, crate::Ask::Print(k)));
+        items.chain(stands).chain(prints).collect()
     }
 
     /// Adds a blueprint, or puts it in the place of one with the same name.
@@ -297,7 +316,20 @@ fn drawn(solved: &Solved, side: bool) -> Vec<Vec<[f64; 2]>> {
             let l = r.length();
             let n = 24;
             out.push((0..=n).map(|i| see(r.spot(l * i as f64 / n as f64).p)).collect());
-            if let Kind::Station { sides, .. } = p.kind {
+            if let Kind::Station { .. } = p.kind && p.fields.shed != track::Shed::None {
+                // A house over the track.
+                let l = r.length() / 2.0;
+                let (low, high) = if p.fields.shed == track::Shed::Factory { (-70.0, 90.0) } else { (-50.0, 60.0) };
+                let at = |x: f64, y: f64| see(r.spot(l + x * l * 0.8).at(y, 0.0));
+                let mut roof = vec![at(-1.0, low), at(-1.0, high)];
+                if p.fields.shed == track::Shed::Factory {
+                    roof.extend([at(-0.7, high + 90.0), at(-0.45, high + 90.0), at(-0.3, high), at(0.3, high + 45.0), at(0.3, high), at(1.0, high + 45.0)]);
+                } else {
+                    roof.push(at(0.0, high + 60.0));
+                }
+                roof.extend([at(1.0, high), at(1.0, low), at(-1.0, low)]);
+                out.push(roof);
+            } else if let Kind::Station { sides, .. } = p.kind {
                 for (k, not) in [(1.0, Sides::Right), (-1.0, Sides::Left)] {
                     if sides != not {
                         out.push((0..=1).map(|i| see(r.spot(l * (0.1 + 0.8 * i as f64)).at(k * 60.0, 0.0))).collect());

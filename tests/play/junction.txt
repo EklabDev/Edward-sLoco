@@ -1,0 +1,103 @@
+# A branch leaves a line and comes back to it, and the train goes both ways.
+wait 1
+key Digit1
+over -98 0
+wait 0.2
+click
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+key Escape
+expect pieces 6
+expect open 2
+# Out of the toolbox and into the track, not on top of it.
+on Junction left
+click
+over -50 0
+wait 0.3
+shot target/play/junction-1-into.png
+click
+expect open 3
+expect pieces 7
+# Undo takes the junction out again, and the line is whole.
+cmd KeyZ
+expect said Undone: laying Junction left
+expect pieces 6
+expect open 2
+down ShiftLeft
+cmd KeyZ
+up ShiftLeft
+expect said Done again: laying Junction left
+expect open 3
+wait 0.3
+shot target/play/junction-2-in.png
+# Building goes on from the junction. After undo, it goes on from there again.
+key Digit3
+key Enter
+key Digit1
+key Enter
+expect open 3
+cmd KeyZ
+expect said Undone: laying Straight
+key Enter
+expect open 3
+wait 0.3
+shot target/play/junction-3-branch.png
+# The branch comes back into the middle of the line, with a junction there.
+on Join
+click
+over 3.1 -8.4
+click
+over 44 0
+wait 0.3
+shot target/play/junction-4-back.png
+click
+expect open 2
+wait 0.3
+# The round button sets the junction, and undo is for the track only.
+key Escape
+wait 0.3
+expect way 0
+on Junction 8
+click
+expect way 1
+expect said set: left
+wait 0.3
+shot target/play/junction-5-signs.png
+cmd KeyZ
+expect way 1
+expect open 3
+down ShiftLeft
+cmd KeyZ
+up ShiftLeft
+expect open 2
+key Escape
+# Its factory goes into the straight track.
+key KeyT
+over -80 0
+wait 0.3
+click
+key KeyT
+key Space
+expect cars 3
+# In the train, the ways of the next junction are there to click.
+key KeyF
+expect riding
+wait 0.5
+on Straight
+click
+expect said set: straight
+on Left
+click
+expect said set: left
+shot target/play/junction-6-ride.png
+key KeyX
+expect said set: straight
+key KeyX
+key Space
+key Escape
+wait 8
+expect moving
+shot target/play/junction-7-train.png

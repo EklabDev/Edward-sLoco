@@ -1,0 +1,82 @@
+# The toolbox is a tree that begins closed. A train is built in a factory,
+# starts there, stops at the station, and stays in the storage.
+wait 1
+shot target/play/factory-1-closed.png
+on Rails
+click
+wait 0.2
+on Stations and trains
+click
+wait 0.3
+shot target/play/factory-2-tree.png
+# Search here, and everywhere.
+on Search
+click
+type tree
+wait 0.3
+on Search only here
+click
+wait 0.3
+shot target/play/factory-3-here.png
+on Search everywhere
+click
+wait 0.3
+shot target/play/factory-4-everywhere.png
+on Clear the search
+click
+key Escape
+# A line of straight track, and T asks for a factory.
+key Digit1
+over -80 0
+wait 0.2
+click
+key Enter
+key Enter
+key Enter
+key Enter
+key Enter
+key Escape
+expect pieces 6
+key KeyT
+expect said Click the track where it should stand
+expect cars 0
+over -55 0
+wait 0.3
+shot target/play/factory-5-into.png
+click
+expect open 2
+expect chosen 1
+on Vehicle 3
+click
+on Tank wagon
+click
+on Vehicle Yellow
+click
+on Add a vehicle
+click
+on Open wagon
+click
+on Vehicle 1
+click
+on Diesel engine
+click
+wait 0.3
+shot target/play/factory-6-board.png
+on Train storage
+click
+over 55 0
+wait 0.3
+click
+expect open 2
+key KeyT
+expect cars 4
+expect said leaves the factory
+wait 3
+shot target/play/factory-7-train.png
+wait 14
+expect still
+expect said in the storage
+shot target/play/factory-8-storage.png
+key Space
+wait 2
+expect moving

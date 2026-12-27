@@ -30,6 +30,11 @@ shot target/play/2-almost.png
 key KeyC
 expect pieces 14
 expect open 0
+# Its factory goes into the straight track.
+key KeyT
+over -6 30
+wait 0.3
+click
 key KeyT
 expect cars 3
 wait 3

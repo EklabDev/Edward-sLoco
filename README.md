@@ -57,8 +57,8 @@ The same workflow makes the Windows folders for Steam. What has to be entered on
 | Choose | Click a piece. Shift and click for one more or less, Shift and drag for a frame, Cmd and click or L for everything connected, Cmd+A for all |
 | Change what is chosen | Drag to move, R to turn, Delete to remove, or use the track editor |
 | Copy | Cmd+C, Cmd+X, Cmd+V, and Cmd+D for a copy at once. Click as often as you like, Esc when done |
-| Undo and redo | Cmd+Z, Shift+Cmd+Z |
-| Toolbox | Click a picture, or drag it into the world. Keys: 1 straight, 2 curve left, 3 curve right, 4 slope up, 5 slope down, 6 draw freely, 7 join two ends, 8 shape the land. While you build roads or roller coasters, 1 to 5 are the same for those |
+| Undo and redo | Cmd+Z, Shift+Cmd+Z. The game says what it undid, and building goes on from there. How junctions are set is not undone |
+| Toolbox | It is a tree: click a section to open it, and the one before closes. Search looks everywhere, or only in the section that is open. Click a picture, or drag it into the world. Keys: 1 straight, 2 curve left, 3 curve right, 4 slope up, 5 slope down, 6 draw freely, 7 join two ends, 8 shape the land. While you build roads or roller coasters, 1 to 5 are the same for those |
 | Shape the land | Land in the toolbox: raise, lower, smooth, flatten, paint, and how high the water is. Hold the mouse button, [ and ] change the size of the brush |
 | Track and land | Track makes its own banks, cuttings, bridges and tunnels, and gives the land back when it is removed. In the track editor a piece can be told to always shape the land, or to stand on a bridge instead of a bank |
 | Lay the blue piece | Click or Enter. R turns it, or attaches it by its next end |
@@ -69,11 +69,13 @@ The same workflow makes the Windows folders for Steam. What has to be entered on
 | Buildings, trees, lamps | In the toolbox, below the track. Beside a road, houses turn to it and stand wall to wall, and lamps and benches go onto the pavement. Hold Alt to put them exactly where the mouse is |
 | Change a building | Choose it and press B, or click "Change this building". Pick a part and click or drag on the grid. [ and ] change the storey, R turns stairs and gable roofs, Esc when done. "Empty floor" in the toolbox is a building to start from nothing |
 | Blueprints | Choose anything, give it a name and click Keep. Also in the building editor |
-| Junctions | X sets the chosen one, and while riding the next one ahead |
+| Junctions | Click track with a junction in the hand to put it into the track. R tries the other ways it fits, and an end that is near is joined by itself. Join makes one too: click an end, and then the middle of other track. The round buttons on the map set which way trains go. While riding, choose the way of the next junction, or press X |
 | Save and open | Cities, in the toolbox. The game also saves by itself, as Autosave |
 | Go on somewhere else | Click a green arrow, or N for new track |
 | Close the gap | C |
-| Train | T puts it on the track or away, Space stops it. There can be one on every separate track |
+| Train | T sends a train out of the train factory on this track, or puts it away. Space stops it. There can be one on every separate track |
+| Train factory | Rails, then Stations and trains. Click straight track to put it in there, and build a train in its window: engines, coaches and wagons, in any color. T brings a factory if there is none. A track without a straight place needs none |
+| Stations and storage | Trains stop at stations for a moment, and stay in a storage until Space or Go sends them out |
 | Time of day | The slider in the toolbox. With "Passes", time goes on by itself |
 | Settings | In the toolbox: full screen, shadows, size of the panels, sound, mouse, and your achievements. M turns the sound off and on |
 | Give to somebody | Cities, then File beside a saved city or a blueprint, and send the file that is shown. To add one that you got, drop it onto the game |

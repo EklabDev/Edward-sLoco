@@ -65,6 +65,11 @@ expect open 2
 key Escape
 wait 0.5
 shot target/play/station-4-connected.png
+# Its factory goes into the straight track.
+key KeyT
+over -42 -75
+wait 0.3
+click
 key KeyT
 expect cars 3
 mark

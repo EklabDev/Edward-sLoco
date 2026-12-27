@@ -23,7 +23,9 @@ A 3D sandbox on a bounded map. You shape the land, lay track and road, put up bu
 | TRK-1 | Lay rail track piece by piece, or drag a free path | 1 |
 | TRK-2 | Pop-up track editor: a floating window with pieces, junctions, slope, lean, gauge and lanes | 2 |
 | TRK-3 | Junctions with switches the player can set, and help to close a circuit | 2 |
-| TOOL-1 | Toolbox with categories, search and pictures. Drag a piece into the world and drop it | 2 |
+| TRN-1 | Train factories: build a train from engines and wagons, and it starts from there | After 7 |
+| TRN-2 | Trains stop at stations, and stay in storages until they are sent out | After 7 |
+| TOOL-1 | Toolbox as a tree of sections that begins closed, with pictures and a search in one section or in all. Drag a piece into the world and drop it | 2 |
 | TOOL-2 | Select by click, box or whole connected track. Move, turn, recolor, delete | 2 |
 | TOOL-3 | Copy, cut, paste and duplicate any selection, with a preview before placing. Place it many times in a row | 2 |
 | TOOL-4 | Undo and redo for everything | 2 |

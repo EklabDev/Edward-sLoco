@@ -7,6 +7,7 @@ mod awards;
 mod camera;
 mod display;
 mod files;
+mod fingers;
 mod house;
 mod kit;
 mod lay;
@@ -72,6 +73,8 @@ pub enum Ask {
     Cut,
     Paste,
     Duplicate,
+    /// Sets a junction to this one of its ways.
+    Throw(u32, usize),
     Undo,
     Redo,
     /// So many vehicles for the train of now, or none.
@@ -79,6 +82,10 @@ pub enum Ask {
     /// A train for the track that the player works on.
     NewTrain,
     NextTrain,
+    /// The train of the drawing board, out of this factory.
+    Make(u32),
+    /// Takes a factory into the hand.
+    Factory,
     /// The time of day, from 0 to 24, and whether it goes on by itself.
     Hour(f32),
     Clock,
@@ -249,7 +256,7 @@ fn main() -> AppExit {
         .add_systems(Last, (close, leave).chain())
         .init_resource::<files::Folder>()
         .init_resource::<kit::Kit>()
-        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (steps::plugin, display::plugin, pad::plugin, shop::plugin, awards::plugin, ui::plugin)));
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (steps::plugin, fingers::plugin, display::plugin, pad::plugin, shop::plugin, awards::plugin, ui::plugin)));
     if DEMO {
         world::limit(DEMO_ROOM[0], DEMO_ROOM[1]);
         app.world_mut().resource_mut::<Town>().city = world::City::new(world::Map::new(DEMO_MAP).unwrap());

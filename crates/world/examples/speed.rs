@@ -76,7 +76,7 @@ fn main() {
     many.apply(Command::Place(Arc::new(Blueprint { things, ..Default::default() }), Put::Ground(DVec3::ZERO, 0.0))).unwrap();
     if let Some(file) = std::env::args().nth(1) {
         let piece = many.track().pieces[0].id;
-        many.apply(Command::Train(1, Some(Stock { piece, cars: 6, speed: 140.0 }))).unwrap();
+        many.apply(Command::Train(1, Some(Stock { piece, cars: 6, speed: 140.0, made: vec![] }))).unwrap();
         std::fs::write(file, many.save()).unwrap();
         return;
     }
@@ -109,7 +109,10 @@ fn main() {
         });
         time("how high everything stands", || c.things().values().map(|t| c.foot(t)).sum::<f32>());
         let to = end.map_or(On::Ground(DVec3::ZERO, 0.0), On::End);
-        time("look at a new piece", || c.preview(&[Laid::new(Kind::Curve { left: true, rise: 0.0 }, Own::new(), to)]).0.len());
+        time("look at a new piece", || c.preview(&[Laid::new(Kind::Curve { left: true, rise: 0.0 }, Own::new(), to)], &Default::default()).0.len());
+        let level = c.track().pieces.iter().filter(|p| matches!(p.kind, Kind::Straight { rise: 0.0, .. })).map(|p| p.id).nth(20).unwrap();
+        let fork = Kind::Junction { fork: track::Fork::Left, length: Len::Units(1.0) };
+        time("look at a junction in the track", || c.into_track(&fork, &Own::new(), level, 100.0, 0, None).map_or(0, |s| s.laid.len()));
         time("warnings and pillars (aside)", || c.survey()());
         time("level crossings (aside)", || track::cross::levels(c.solved()).0.len());
         time("advice alone", || c.track().advice(c.solved()).len());

@@ -135,7 +135,9 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     let dt = time.delta_secs().min(0.1);
     let size = town.city.map().size();
     let aim = &mut sky.aim;
-    let held = |a, b| pointer.keys && (keys.pressed(a) || keys.pressed(b));
+    // Cmd+D and Cmd+A are for what is chosen, and not to move.
+    let command = keys.any_pressed([KeyCode::SuperLeft, KeyCode::SuperRight, KeyCode::ControlLeft, KeyCode::ControlRight]);
+    let held = |a, b| pointer.keys && !command && (keys.pressed(a) || keys.pressed(b));
     let axis = |a: bool, b: bool| a as i32 as f32 - b as i32 as f32;
     let go = Vec2::new(axis(held(KeyCode::KeyD, KeyCode::ArrowRight), held(KeyCode::KeyA, KeyCode::ArrowLeft)), axis(held(KeyCode::KeyS, KeyCode::ArrowDown), held(KeyCode::KeyW, KeyCode::ArrowUp)));
     let mut by = (go.normalize_or_zero() + pad.go) * aim.far * 0.9 * dt;

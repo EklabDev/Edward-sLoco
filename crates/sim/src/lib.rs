@@ -9,7 +9,7 @@ pub use coast::{Coast, Lost};
 use glam::DVec3;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::Arc;
-use track::{End, INSIDE, Solid, Solved, Spot};
+use track::{End, INSIDE, Kind, Shed, Solid, Solved, Spot};
 
 /// How junctions are set: which of the ways from an end is taken. Those that
 /// are not listed take their first one.
@@ -46,6 +46,11 @@ impl Rails {
         let pieces = solved.pieces.iter().filter(|p| !p.fields.is_road()).map(|p| (p.id, p.clone())).collect();
         let joined = solved.joints.iter().flat_map(|(a, b)| [(*a, *b), (*b, *a)]).collect();
         Self { pieces, joined, switches: switches.clone() }
+    }
+
+    /// Whether trains stop here for people, or stay here.
+    fn stops(&self, piece: u32) -> Option<Shed> {
+        self.pieces.get(&piece).filter(|p| matches!(p.kind, Kind::Station { .. }) && p.fields.shed != Shed::Factory).map(|p| p.fields.shed)
     }
 
     fn leg(&self, way: Key, forward: bool) -> Option<Leg> {
@@ -141,6 +146,26 @@ pub fn ways(piece: &Solid) -> usize {
     (0..piece.centers.len()).map(from).max().unwrap_or(1).max(1)
 }
 
+/// The ways that a train can take from an end of a junction, by their sides, in
+/// the order of the switch. Without an end, from the first where it can choose.
+pub fn sides(piece: &Solid, from: Option<usize>) -> Vec<String> {
+    let lines = |k: usize| -> Vec<(DVec3, DVec3)> {
+        let ways = piece.routes.iter().filter_map(|r| Some((r, r.ends?.iter().position(|e| *e == k)?)));
+        ways.filter_map(|(r, i)| {
+            let (a, b) = (r.spots.first()?, r.spots.last()?);
+            Some(if i == 0 { (a.t, b.p - a.p) } else { (-b.t, a.p - b.p) })
+        }).collect()
+    };
+    let ways = from.map(lines).or_else(|| (0..piece.centers.len()).map(lines).find(|l| l.len() > 1)).unwrap_or_default();
+    let side = |(t, v): &(DVec3, DVec3)| {
+        let turn = (t.x * v.y - t.y * v.x).atan2(t.x * v.x + t.y * v.y).to_degrees();
+        if turn > 2.0 { "Left" } else if turn < -2.0 { "Right" } else { "Straight" }
+    };
+    let all: Vec<&str> = ways.iter().map(side).collect();
+    let count = |s: &str, n: usize| all[..n].iter().filter(|a| **a == s).count();
+    all.iter().enumerate().map(|(i, s)| if count(s, all.len()) > 1 { format!("{s} {}", count(s, i) + 1) } else { s.to_string() }).collect()
+}
+
 enum After {
     /// Around and around.
     Itself,
@@ -170,6 +195,8 @@ pub struct Pose {
 const COUPLING: f64 = 4.0;
 /// How long a train waits before it goes back.
 const TURN: f64 = 2.0;
+/// How long it waits in a station for people.
+const BOARD: f64 = 5.0;
 /// How far from a level crossing a train is out of the way of cars.
 const CLEAR: f64 = 100.0;
 
@@ -184,6 +211,13 @@ pub struct Train {
     backwards: bool,
     speed: f64,
     waits: f64,
+    /// Seconds until it leaves the station where it stands.
+    boards: f64,
+    /// The station that it is done with. It counts again when the train was away.
+    done: Option<u32>,
+    /// The storage that it came to just now, for whoever wants to tell. Taken
+    /// from here.
+    pub stored: Option<u32>,
     /// How far it may go because of cars on a level crossing.
     held: f64,
     /// As fast as it would like to go.
@@ -199,8 +233,11 @@ impl Train {
     /// Puts a train on a piece, reaching back over the pieces before it.
     pub fn new(rails: &Rails, piece: u32, cars: Vec<Car>) -> Result<Self, String> {
         let leg = rails.leg((piece, 0, 0), true).ok_or("There is no track there.")?;
-        let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, held: f64::INFINITY, cruise: 140.0, pull: 25.0, running: true, coast: None };
+        let mut t = Self { cars, legs: [leg].into(), front: leg.long, backwards: false, speed: 0.0, waits: 0.0, boards: 0.0, done: None, stored: None, held: f64::INFINITY, cruise: 140.0, pull: 25.0, running: true, coast: None };
         t.settle(rails)?;
+        // It leaves the station that it begins in.
+        let done = t.under().map(|l| l.way.0).find(|p| rails.stops(*p).is_some());
+        t.done = done;
         Ok(t)
     }
 
@@ -283,19 +320,53 @@ impl Train {
             }
             return;
         }
+        if self.boards > 0.0 {
+            self.boards -= dt;
+            return;
+        }
         let want = if self.running { self.cruise } else { 0.0 };
         self.speed += (want - self.speed).clamp(-self.pull * dt * 1.5, self.pull * dt);
         // Slow enough to stop where the track does.
         let brake = self.pull * 1.5;
         let free = self.free(rails, self.speed * self.speed / (2.0 * brake) + self.speed * dt + 1.0);
-        let may = free.min(self.held);
+        if self.done.is_some_and(|d| !self.under().any(|l| l.way.0 == d)) {
+            self.done = None;
+        }
+        let stop = self.halt(rails).map(|(id, far)| (id, far.min(free)));
+        let may = free.min(self.held).min(stop.map_or(f64::INFINITY, |s| s.1));
         self.speed = self.speed.min((2.0 * brake * may).sqrt());
         let by = (self.speed * dt).min(may);
         self.front += if self.backwards { -by } else { by };
-        if self.running && free < 0.5 {
+        if let Some((id, _)) = stop.filter(|s| self.running && s.1 < 0.5) {
+            (self.speed, self.done) = (0.0, Some(id));
+            if rails.stops(id) == Some(Shed::Storage) {
+                (self.running, self.stored) = (false, Some(id));
+            } else {
+                self.boards = BOARD;
+            }
+        } else if self.running && free < 0.5 {
             (self.speed, self.waits) = (0.0, TURN);
         }
         self.forget();
+    }
+
+    /// The next station on the track that is known, and how far it is until the
+    /// middle of the train is in the middle of it.
+    fn halt(&self, rails: &Rails) -> Option<(u32, f64)> {
+        let mut s = 0.0;
+        let mut best: Option<(u32, f64)> = None;
+        for l in &self.legs {
+            let far = (s + l.long / 2.0 - (self.front - self.long() / 2.0)) * if self.backwards { -1.0 } else { 1.0 };
+            s += l.long;
+            if far > -1.0 && self.done != Some(l.way.0) && rails.stops(l.way.0).is_some() && best.is_none_or(|b| far < b.1) {
+                best = Some((l.way.0, far.max(0.0)));
+            }
+        }
+        best
+    }
+    /// It stands in a station and people get in.
+    pub fn boards(&self) -> bool {
+        self.boards > 0.0
     }
 
     /// Forgets the track that is far away.
@@ -406,11 +477,11 @@ impl Train {
     }
 
     /// The next junction in the way it runs, where it has a choice.
-    pub fn junction(&self, rails: &Rails) -> Option<u32> {
+    pub fn junction(&self, rails: &Rails) -> Option<End> {
         let mut leg = if self.backwards { self.under().next()?.back() } else { *self.under().last()? };
         for _ in 0..60 {
             if let After::Track(e) = rails.after(leg) && rails.ways(e).len() > 1 {
-                return Some(e.0);
+                return Some(End(e.0, rails.pieces.get(&e.0)?.end(e.1)));
             }
             leg = rails.next(leg)?;
         }
@@ -531,6 +602,51 @@ mod tests {
     }
 
     #[test]
+    fn it_stops_at_stations_and_stays_in_storage() {
+        let hall = || Kind::Station { length: Len::Units(2.0), sides: track::Sides::Both, platform: 40.0 };
+        let mut t = chain([straight(4.0), hall(), straight(4.0), hall(), straight(4.0), hall(), straight(4.0)]);
+        let ids: Vec<u32> = t.pieces.iter().map(|p| p.id).collect();
+        for (k, shed) in [(1, "factory"), (5, "storage")] {
+            t.piece_mut(ids[k]).unwrap().own.insert("shed".into(), shed.into());
+        }
+        let rails = lay(&t);
+        let mut train = Train::new(&rails, ids[1], vec![Car { long: 60.0, base: 40.0 }; 2]).unwrap();
+        // Out of the factory without a stop, and into the middle of the station.
+        let mut at = 0.0;
+        while !train.boards() && at < 60.0 {
+            train.step(&rails, 0.02);
+            at += 0.02;
+        }
+        assert_eq!((train.piece(), train.speed()), (ids[3], 0.0));
+        let poses = train.poses(&rails);
+        let middle = (poses[0].at.x + poses[1].at.x) / 2.0;
+        let spot = rails.pieces[&ids[3]].routes[0].spot(160.0).p.x;
+        assert!((middle - spot).abs() < 2.0, "{middle} {spot}");
+        // It goes on by itself, and stays in the storage until it is sent out.
+        for _ in 0..3000 {
+            train.step(&rails, 0.02);
+        }
+        assert_eq!((train.piece(), train.running, train.stored), (ids[5], false, Some(ids[5])));
+        train.running = true;
+        for _ in 0..200 {
+            train.step(&rails, 0.02);
+        }
+        assert!(train.speed() > 50.0 && train.piece() != ids[3]);
+        // On the way back it stops at each of them again.
+        let mut stops = vec![];
+        for _ in 0..6000 {
+            train.step(&rails, 0.02);
+            if train.boards() || !train.running {
+                if stops.last() != Some(&train.piece()) {
+                    stops.push(train.piece());
+                }
+                train.running = true;
+            }
+        }
+        assert_eq!(stops[..2], [ids[5], ids[3]], "{stops:?}");
+    }
+
+    #[test]
     fn switches_choose_the_way() {
         let mut t = chain([straight(4.0), Kind::Junction { fork: Fork::Left, length: Len::Units(1.0) }, straight(4.0)]);
         t.add(straight(4.0), Some(Attach { to: End(2, 2), mine: 0 }), DVec3::ZERO, 0.0);
@@ -540,7 +656,7 @@ mod tests {
             let rails = Rails::new(&solved, &Switches::from([(2, set)]));
             assert_eq!(rails.choices(2).len(), 1);
             let mut train = Train::new(&rails, 1, vec![CAR; 2]).unwrap();
-            assert_eq!(train.junction(&rails), Some(2));
+            assert_eq!(train.junction(&rails).map(|e| e.0), Some(2));
             run(&mut train, &rails, 7.0);
             assert_eq!(train.piece(), goal);
             // Thrown under the train, or behind it, a switch does not lose it.

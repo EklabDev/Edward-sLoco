@@ -41,8 +41,8 @@ shot target/play/edit-3-red.png
 cmd KeyZ
 expect same
 key Escape
-# Set the junction from the seat. The train goes on the chosen
-# piece, which has to be longer than the train.
+# Set the junction from the seat. The train starts in a factory in the
+# first piece.
 over -40 0
 wait 0.2
 click
@@ -51,6 +51,11 @@ wait 0.3
 on Length 8
 click
 wait 0.3
+# Its factory goes into the straight track.
+key KeyT
+over -20 0
+wait 0.3
+click
 key KeyT
 expect cars 3
 key KeyF

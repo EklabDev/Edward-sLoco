@@ -17,8 +17,8 @@ on Straight
 release
 expect pieces 1
 key Escape
-# The junction is set, and set back by undo.
-over -14 0
+# The junction is set, and set back. That is no step for undo.
+over -8 0
 wait 0.2
 click
 expect chosen 1
@@ -26,11 +26,11 @@ key KeyX
 expect way 1
 wait 0.3
 shot target/play/tools-2-switched.png
-cmd KeyZ
+key KeyX
 expect way 0
 # Moved with the mouse, turned, and all of it undone.
 mark
-over -14 0
+over -8 0
 press
 over 0 15
 over 16 40
@@ -98,10 +98,16 @@ click
 key Enter
 key Enter
 key Escape
+# Its factory goes into the straight track.
+key KeyT
+over 20 0
+wait 0.3
+click
 key KeyT
 expect cars 3
 wait 1
 cmd KeyZ
 expect cars 0
+cmd KeyZ
 cmd KeyZ
 expect pieces 2

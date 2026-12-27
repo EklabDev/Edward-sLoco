@@ -13,7 +13,8 @@
 //!     pad NAME [down|up]       a button of a controller, such as A or RT
 //!     stick left|right X Y SECONDS    to the right and up, from -1 to 1
 //!     type WORDS
-//!     on BUTTON         the mouse to a button with this name, scrolled into view
+//!     on BUTTON         the mouse to a button with this name, scrolled into view. The
+//!                       toolbox opens the section where it is
 //!     inside X Y Z      the mouse to a place in the open building, in its metres
 //!     window W H        another size for the window
 //!     scroll NOTCHES
@@ -69,6 +70,8 @@ enum Order {
     /// A button or a stick of a controller.
     Pad(GamepadInput, f32),
     Key(KeyCode, bool),
+    /// What the system knows about a key.
+    Finger(KeyCode, bool),
     Scroll(f32),
     Wait(f32),
     Shot(String),
@@ -84,14 +87,17 @@ pub struct Script {
     /// How often it looked for a button.
     tries: u32,
     mark: String,
+    /// Where the camera was in the last frame, and how far it moved since.
+    eye: Vec3,
+    slide: f32,
     pad: Option<Entity>,
     /// How long each frame took, in milliseconds.
     frames: Option<Vec<f32>>,
 }
 
-const KEYS: [KeyCode; 39] = {
+const KEYS: [KeyCode; 40] = {
     use KeyCode::*;
-    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyM, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight]
+    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyM, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Tab]
 };
 
 impl Script {
@@ -126,6 +132,9 @@ impl Script {
                 ["cmd", k] => vec![Order::Key(KeyCode::SuperLeft, true), Order::Key(key(k)?, true), Order::Key(key(k)?, false), Order::Key(KeyCode::SuperLeft, false)],
                 ["down", k] => vec![Order::Key(key(k)?, true)],
                 ["up", k] => vec![Order::Key(key(k)?, false)],
+                // As a finger does it, and whether the game is told or not.
+                ["finger", k, "down"] => vec![Order::Finger(key(k)?, true)],
+                ["finger", k, "up"] => vec![Order::Finger(key(k)?, false)],
                 ["type", ..] => vec![Order::Type(line[5..].into())],
                 ["on", ..] => vec![Order::On(line[3..].into())],
                 ["drop", ..] => vec![Order::Drop(line[5..].into())],
@@ -142,13 +151,13 @@ impl Script {
                 ["shot", file] => vec![Order::Shot(file.into())],
                 ["expect", "said", ..] => vec![Order::Said(line[12..].into())],
                 ["expect", "land", x, z, h] => vec![Order::Land(n(x)?, n(z)?, n(h)?)],
-                ["expect", what @ ("riding" | "driving" | "sky" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
+                ["expect", what @ ("riding" | "driving" | "sky" | "still" | "sliding" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
                 ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "things" | "parts" | "looks" | "step" | "trains" | "rounds" | "lost"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
                 _ => return Err(bad()),
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
         }
-        Ok(Self { orders, until: 0.0, shooting: false, tries: 0, mark: String::new(), pad: None, frames: None })
+        Ok(Self { orders, until: 0.0, shooting: false, tries: 0, mark: String::new(), eye: Vec3::ZERO, slide: 0.0, pad: None, frames: None })
     }
 }
 
@@ -173,6 +182,7 @@ struct Hands<'w> {
     key: MessageWriter<'w, KeyboardInput>,
     files: MessageWriter<'w, bevy::window::FileDragAndDrop>,
     folder: Res<'w, crate::files::Folder>,
+    fingers: ResMut<'w, crate::fingers::Fingers>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,6 +191,8 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
     if let Some(f) = &mut script.frames {
         f.push(time.delta_secs() * 1000.0);
     }
+    let eye = camera.1.translation();
+    (script.slide, script.eye) = (eye.distance(script.eye), eye);
     // A few frames for each order, as for a person.
     if script.shooting || now < script.until || frame.0 < 10 || !frame.0.is_multiple_of(3) {
         return;
@@ -289,6 +301,10 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 GamepadInput::Axis(a) => RawGamepadEvent::Axis(RawGamepadAxisChangedEvent::new(pad, a, value)),
             });
         }
+        Order::Finger(key, down) => {
+            let held = hands.fingers.script.get_or_insert_default();
+            if down { held.insert(key); } else { held.remove(&key); }
+        }
         Order::Key(key_code, down) => _ = hands.key.write(KeyboardInput { key_code, logical_key: Key::Dead(None), state: state(down), text: None, repeat: false, window }),
         Order::Scroll(y) => hands.mouse.scroll(window, y),
         Order::Wait(s) => script.until = now + s,
@@ -329,6 +345,8 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 "way" => town.city.switches().values().next().copied().unwrap_or(0),
                 "changed" => (seen(&town) == script.mark) as usize,
                 "same" => (seen(&town) != script.mark) as usize,
+                "still" => (script.slide > 0.01) as usize,
+                "sliding" => (script.slide <= 0.01) as usize,
                 "riding" => (*view == View::Sky) as usize,
                 "sky" => (*view != View::Sky) as usize,
                 _ => yard.train().is_none_or(|t| t.speed() < 1.0) as usize,

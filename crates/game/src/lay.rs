@@ -17,8 +17,9 @@ use world::{Clip, Command, Dab, Laid, On, Put, Thing, Way, to_track, to_world};
 pub fn plugin(app: &mut App) {
     app.init_resource::<Lay>()
         .init_resource::<Ghost>()
+        .init_resource::<Signs>()
         .add_systems(Startup, setup)
-        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), (arrows, ring).in_set(Step::Look)));
+        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), (arrows, signs, ring).in_set(Step::Look)));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -96,12 +97,14 @@ pub struct Lay {
     frame: Option<Vec2>,
     /// Where the mouse went down, if it is still there.
     down: Option<Vec2>,
+    /// All ends were joined just now, so the hand is empty.
+    closed: bool,
     /// Joining takes a search, so its answer is kept.
     found: Option<Joint>,
 }
 
 /// Two ends, the revision of the city, and what joins them there.
-type Joint = (End, End, u64, Result<Vec<Laid>, String>);
+type Joint = (End, End, u64, Result<Command, String>);
 
 /// Track that is being drawn.
 struct Line {
@@ -140,6 +143,7 @@ impl Default for Lay {
             drag: None,
             frame: None,
             down: None,
+            closed: false,
             found: None,
         }
     }
@@ -160,9 +164,31 @@ impl Lay {
     }
 
     fn take(&mut self, tool: Tool) {
-        (self.tool, self.line, self.drag, self.frame, self.mine) = (tool, None, None, None, 0);
+        (self.tool, self.line, self.drag, self.frame, self.mine, self.closed) = (tool, None, None, None, 0, false);
         if tool != Tool::Select {
             self.chosen.clear();
+        }
+    }
+
+    /// After undo or redo, the hand is where it was then: building goes on from
+    /// the end that is free again, and what was removed and came back is chosen.
+    fn follow(&mut self, city: &world::City, t: &world::Turned, undo: bool) {
+        if self.closed && self.tool == Tool::Select && self.chosen.is_empty() && !t.went.is_empty() {
+            self.take(Tool::Piece);
+        }
+        let far = |id: u32| city.solved().open.iter().filter(|e| e.0 == id).max_by_key(|e| e.1 == 1).copied();
+        match self.tool {
+            Tool::Piece => {
+                let free = |p: &track::Piece| p.on.map(|a| a.to).filter(|e| city.solved().open.contains(e));
+                if let Some(e) = t.came.iter().rev().find_map(|id| far(*id)).or_else(|| t.went.iter().find_map(free)) {
+                    self.end = Some(e);
+                } else if !t.went.is_empty() {
+                    self.end = self.end.filter(|e| city.solved().open.contains(e));
+                }
+                self.mine = 0;
+            }
+            Tool::Select if undo && !t.came.is_empty() => self.chosen = t.came.iter().copied().collect(),
+            _ => {}
         }
     }
 
@@ -194,6 +220,9 @@ impl Lay {
             new.extend(world::city::looks(&self.own));
             self.own = new;
         }
+        // Only stations that are factories or storages say so.
+        self.own.remove("shed");
+        self.own.extend(own.get("shed").map(|s| ("shed".to_string(), s.clone())));
     }
 
     /// The frame from where it began to the mouse.
@@ -299,6 +328,20 @@ fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
     best
 }
 
+/// The track under a ray, and how far along it.
+fn along_at(town: &Town, ray: Ray3d) -> Option<(u32, f64)> {
+    let (id, along) = piece_at(town, ray)?;
+    let p = to_track(ray.origin + *ray.direction * along);
+    let spots = &town.city.solved().piece(id)?.routes.first()?.spots;
+    // Between two spots, because a straight has only a few.
+    let near = |w: &[track::Spot]| {
+        let (d, l) = (w[1].p - w[0].p, w[1].s - w[0].s);
+        let k = ((p - w[0].p).dot(d) / d.length_squared().max(1e-9)).clamp(0.0, 1.0);
+        ((w[0].p + d * k).distance(p), w[0].s + l * k)
+    };
+    spots.windows(2).map(near).min_by(|a, b| a.0.total_cmp(&b.0)).map(|n| (id, n.1))
+}
+
 /// Where a ray meets the surface of a road, for what stands on it. A bridge is
 /// nearer than the land under it.
 fn deck_at(town: &Town, ray: Ray3d) -> Option<DVec3> {
@@ -383,6 +426,8 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
                 Tool::Join => match (lay.end, end_at(&town, camera, eye, at, lay.end, lay.end.map(|e| town.city.solved().sort(e.0)))) {
                     (None, Some(e)) => lay.end = Some(e),
                     (Some(_), Some(_)) => _ = ask.write(Ask::Build),
+                    // To the middle of other track, or why not.
+                    (Some(_), None) if lay.plan.is_some() || matches!(lay.found, Some((_, End(_, usize::MAX), _, Err(_)))) => _ = ask.write(Ask::Build),
                     _ => lay.end = None,
                 },
                 Tool::Piece => match lay.end.and_then(|now| end_at(&town, camera, eye, at, Some(now), Some(lay.sort()))) {
@@ -454,6 +499,10 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
         let ray = camera.viewport_to_world(eye, pointer.at?).ok()?;
         city.ground().hit(ray.origin, *ray.direction).map(to_track)
     };
+    let over = || {
+        let ray = camera.viewport_to_world(eye, pointer.at?).ok()?;
+        along_at(&town, ray)
+    };
     let near = |but, road| pointer.at.and_then(|at| end_at(&town, camera, eye, at, but, road));
     lay.plan = match lay.tool {
         _ if *view != View::Sky => None,
@@ -474,18 +523,38 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
         Tool::Join => lay.end.and_then(|a| {
             let Some(b) = near(Some(a), Some(solved.sort(a.0))).filter(|b| b.0 != a.0) else {
                 lay.found = None;
-                return None;
+                let (id, s) = over().filter(|o| o.0 != a.0)?;
+                let made = city.branch(a, id, s);
+                if made.is_none() {
+                    lay.found = Some((a, End(id, usize::MAX), city.laid(), Err("A junction does not fit there. It needs level track with some room, and an end that can bend to it.".into())));
+                }
+                return made.map(world::Splice::command);
             };
             if lay.found.as_ref().is_none_or(|f| (f.0, f.1, f.2) != (a, b, city.laid())) {
-                lay.found = Some((a, b, city.laid(), city.join(a, b)));
+                lay.found = Some((a, b, city.laid(), city.joined(a, b)));
             }
-            Some(Command::Lay(lay.found.as_ref()?.3.clone().ok()?))
+            lay.found.as_ref()?.3.clone().ok()
         }),
         Tool::Piece => {
             // Straight from the toolbox, it goes where the mouse is.
             let end = lay.end.filter(|_| !lay.carried).or_else(|| near(None, Some(lay.sort())));
-            let on = end.map(On::End).or_else(|| Some(On::Ground(place()?, lay.yaw)));
-            on.map(|on| Command::Lay(vec![Laid { mine: if end.is_some() { lay.mine } else { 0 }, ..Laid::new(lay.kind.clone(), lay.own.clone(), on) }]))
+            // A junction goes into the track under the mouse. The piece that is
+            // built on right now is left alone: there, it goes to the end.
+            let forks = matches!(lay.kind, Kind::Junction { .. } | Kind::Form { .. } | Kind::Ways { .. } | Kind::Crossing { .. } | Kind::Meet { .. } | Kind::Station { .. });
+            let into = || {
+                let (id, s) = over().filter(|o| lay.end.is_none_or(|e| lay.carried || e.0 != o.0))?;
+                city.into_track(&lay.kind, &lay.own, id, s, lay.mine, None)
+            };
+            if forks && near(None, Some(lay.sort())).is_none() && let Some(s) = into() {
+                Some(s.command())
+            } else {
+                match end {
+                    Some(e) => Some(city.fit(&lay.kind, &lay.own, e, lay.mine).command()),
+                    // Not on top of track that it does not fit into.
+                    None if matches!(lay.kind, Kind::Station { .. }) && over().is_some_and(|o| solved.sort(o.0) == lay.sort()) => None,
+                    None => place().map(|p| Command::Lay(vec![Laid::new(lay.kind.clone(), lay.own.clone(), On::Ground(p, lay.yaw))])),
+                }
+            }
         }
         Tool::Paste => lay.hold.as_ref().and_then(|clip| {
             let open = &clip.solved.open;
@@ -539,6 +608,15 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 lay.take(Tool::Piece);
                 continue;
             }
+            Ask::Factory => {
+                let Some(item) = kit.find("Train factory").and_then(|i| kit.items.get(i)) else { continue };
+                lay.kind = item.kind.clone();
+                lay.change_to(&item.own);
+                lay.take(Tool::Piece);
+                // Into the track, and not to the end of it.
+                lay.end = None;
+                continue;
+            }
             Ask::Print(i) => {
                 let Some(p) = kit.prints.get(*i) else { continue };
                 lay.take(Tool::Paste);
@@ -588,7 +666,8 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                     Ok(Command::Move(lay.chosen.clone(), Put::Ground(middle, *by)))
                 } else {
                     let joined = match &lay.plan {
-                        Some(Command::Lay(l)) => matches!(l[..], [Laid { on: On::End(_), .. }]),
+                        Some(Command::Lay(l)) => matches!(l[..], [Laid { on: On::End(_), .. }, ..]),
+                        Some(Command::Splice(_)) => true,
                         Some(Command::Place(_, put)) => matches!(put, Put::Join { .. }),
                         _ => false,
                     };
@@ -629,9 +708,13 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 continue;
             }
             Ask::Undo | Ask::Redo => {
-                let done = if *a == Ask::Undo { town.city.undo() } else { town.city.redo() };
-                if !done {
-                    town.say(&time, if *a == Ask::Undo { "There is nothing to undo." } else { "There is nothing to do again." }, false);
+                let undo = *a == Ask::Undo;
+                match if undo { town.city.back() } else { town.city.again() } {
+                    Some(t) => {
+                        town.say(&time, format!("{}: {}.", if undo { "Undone" } else { "Done again" }, t.text), false);
+                        lay.follow(&town.city, &t, undo);
+                    }
+                    None => town.say(&time, if undo { "There is nothing to undo." } else { "There is nothing to do again." }, false),
                 }
                 continue;
             }
@@ -682,7 +765,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                     },
                 }
             }
-            Ask::Close => town.city.close(lay.end).map(Command::Lay),
+            Ask::Close => town.city.closing(lay.end),
             Ask::Example => Ok(Command::Lay(world::City::example())),
             Ask::Edit(list, stroke) => {
                 if let Err(e) = town.city.apply_in(Command::Edit(list.clone()), Some(*stroke)) {
@@ -690,6 +773,7 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 }
                 continue;
             }
+            Ask::Throw(id, way) => Ok(Command::Switch(*id, *way)),
             Ask::Switch(id) => {
                 // The one that is chosen, or the next one ahead of the train.
                 let one = || if *view == View::Sky { lay.chosen.iter().copied().find(|id| town.city.solved().piece(*id).is_some_and(|p| sim::ways(p) > 1)) } else { yard.junction() };
@@ -721,13 +805,17 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 continue;
             }
         };
-        let (lays, places, throws) = (matches!(command, Command::Lay(_)), matches!(command, Command::Place(..)), if let Command::Switch(id, w) = command { Some((id, w)) } else { None });
+        let (lays, places, throws) = (matches!(command, Command::Lay(_) | Command::Splice(_)), matches!(command, Command::Place(..)), if let Command::Switch(id, w) = command { Some((id, w)) } else { None });
+        let into = matches!(command, Command::Splice(_));
         let was_open = !town.city.solved().open.is_empty();
         match town.city.apply(command) {
             Ok(new) => {
                 if let Some((id, w)) = throws {
-                    let n = town.city.solved().piece(id).map_or(1, sim::ways);
-                    town.say(&time, format!("The junction is set to way {} of {n}.", w + 1), false);
+                    let from = yard.ahead().filter(|e| *view != View::Sky && e.0 == id).map(|e| e.1);
+                    let sides = town.city.solved().piece(id).map(|p| sim::sides(p, from)).unwrap_or_default();
+                    if let Some(s) = sides.get(w % sides.len().max(1)) {
+                        town.say(&time, format!("The junction is set: {}.", s.to_lowercase()), false);
+                    }
                 }
                 if lays && lay.tool != Tool::Join {
                     // On from the far end of what was laid.
@@ -739,15 +827,26 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                         let far = |e: &&End| e.0 == *id && s.lane(e.1) == 0 && !(free && e.1 == 0);
                         town.city.solved().open.iter().find(far).copied()
                     });
-                    lay.end = next;
+                    // A junction whose far end is joined may have another one.
+                    let other = || town.city.solved().open.iter().filter(|_| new.len() > 1).rfind(|e| new.contains(&e.0)).copied();
+                    lay.end = next.or_else(other);
                     lay.mine = 0;
+                }
+                // A new factory is there to build a train in.
+                if let Some(id) = new.iter().copied().find(|id| lays && town.city.solved().piece(*id).is_some_and(crate::train::factory)) {
+                    if into {
+                        lay.take(Tool::Select);
+                        lay.chosen = [id].into();
+                    }
+                    town.say(&time, if into { "Build your train in the window of the factory. Key T sends it out." } else { "Key T sends a train out of the factory. Click the factory to build your own train." }, false);
                 }
                 if (lays || places) && was_open && !new.is_empty() && town.city.solved().open.is_empty() {
                     if lay.tool != Tool::Paste {
                         lay.take(Tool::Select);
+                        lay.closed = true;
                     }
                     let roads = new.iter().any(|id| town.city.solved().is_road(*id));
-                    town.say(&time, if roads { "All ends are joined." } else { "The circuit is closed. Key T puts a train on it." }, false);
+                    town.say(&time, if roads { "All ends are joined." } else { "The circuit is closed." }, false);
                 }
             }
             Err(e) => town.say(&time, e, true),
@@ -794,7 +893,7 @@ fn setup(mut commands: Commands, mut materials: ResMut<Assets<StandardMaterial>>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>, mut models: ResMut<Looks>, mut places: Query<&mut Transform>, mut looks: Query<&mut MeshMaterial3d<StandardMaterial>>) {
+fn haunt(mut commands: Commands, (lay, view): (Res<Lay>, Res<View>), mut town: ResMut<Town>, mut ghost: ResMut<Ghost>, tints: Res<Tints>, time: Res<Time<Real>>, mut meshes: ResMut<Assets<Mesh>>, mut models: ResMut<Looks>, mut places: Query<&mut Transform>, mut looks: Query<&mut MeshMaterial3d<StandardMaterial>>) {
     let ghost = &mut *ghost;
     let changed = ghost.revision != town.city.laid();
     ghost.revision = town.city.laid();
@@ -804,19 +903,26 @@ fn haunt(mut commands: Commands, lay: Res<Lay>, mut town: ResMut<Town>, mut ghos
         let skin = skin::piece(p);
         (Mesh3d(meshes.add(toy::track(&skin, None))), MeshMaterial3d(tint.clone()), Transform::from_translation(to_world(skin.from) + up), bevy::light::NotShadowCaster)
     };
-    if changed || ghost.chosen != lay.chosen {
+    // From a seat, nothing is painted over what is chosen.
+    let chosen = if *view == View::Sky { lay.chosen.clone() } else { default() };
+    if changed || ghost.chosen != chosen {
         ghost.marks.drain(..).for_each(|e| commands.entity(e).despawn());
-        ghost.marks.extend(lay.chosen.iter().filter_map(|id| town.city.solved().piece(*id)).map(|p| commands.spawn(show(p, &tints.chosen)).id()));
-        ghost.chosen.clone_from(&lay.chosen);
+        ghost.marks.extend(chosen.iter().filter_map(|id| town.city.solved().piece(*id)).map(|p| commands.spawn(show(p, &tints.chosen)).id()));
+        ghost.chosen = chosen;
     }
 
     let mut why = ghost.why.clone();
-    let laid: &[Laid] = if let Some(Command::Lay(l)) = &lay.plan { l } else { &[] };
+    let none = BTreeSet::new();
+    let (laid, gone): (&[Laid], _) = match &lay.plan {
+        Some(Command::Lay(l)) => (l, &none),
+        Some(Command::Splice(s)) => (&s.laid, &s.gone),
+        _ => (&[], &none),
+    };
     if changed || ghost.laid != laid {
         ghost.pieces.drain(..).for_each(|e| commands.entity(e).despawn());
         ghost.laid = laid.to_vec();
         if !laid.is_empty() {
-            let (pieces, fine) = town.city.preview(laid);
+            let (pieces, fine) = town.city.preview(laid, gone);
             ghost.pieces.extend(pieces.iter().map(|p| commands.spawn(show(p, if fine.is_ok() { &tints.good } else { &tints.bad })).id()));
             why = fine.err();
         }
@@ -918,6 +1024,47 @@ fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, v
         let long = (eye.distance(at) * 0.045).max(2.0);
         let color = if lay.end == Some(*e) && matches!(lay.tool, Tool::Piece | Tool::Join) { Color::srgb(1.0, 0.55, 0.1) } else { Color::srgb(0.1, 0.75, 0.3) };
         gizmos.arrow(at, at + toy::direction(p.dir()) * long, color).with_tip_length(long * 0.4);
+    }
+}
+
+/// Where junctions are in the window, and which way they are set there. Each
+/// has a button, to set it without looking for the key.
+#[derive(Resource, Default)]
+pub struct Signs(pub Vec<Sign>);
+
+pub struct Sign {
+    pub id: u32,
+    pub at: Vec2,
+    pub way: Vec2,
+}
+
+fn signs(mut signs: ResMut<Signs>, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, view: Res<View>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>) {
+    signs.0.clear();
+    // With something in the hand, they would be in its way.
+    if *view != View::Sky || lay.tool != Tool::Select || lay.drag.is_some() || lay.frame.is_some() {
+        return;
+    }
+    let (camera, eye) = *camera;
+    let size = camera.logical_viewport_size().unwrap_or_default();
+    let mut all: Vec<(f32, Sign)> = vec![];
+    for p in town.city.solved().pieces.iter().filter(|p| p.routes.len() > 1 && sim::ways(p) > 1) {
+        let far = eye.translation().distance(to_world(p.at));
+        if far > 330.0 {
+            continue;
+        }
+        let Some([a, .., b]) = yard.choices(p.id).into_iter().next().and_then(|w| Some([*w.first()?, w[w.len() / 2], *w.last()?])) else { continue };
+        let spot = |q: DVec3| camera.world_to_viewport(eye, to_world(q) + Vec3::Y * 2.5).ok();
+        let (Some(a), Some(b)) = (spot(a), spot(b)) else { continue };
+        if a.cmpge(Vec2::splat(16.0)).all() && a.cmplt(size - 16.0).all() {
+            all.push((far, Sign { id: p.id, at: a, way: (b - a).normalize_or(Vec2::NEG_Y) }));
+        }
+    }
+    all.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Those of a busy station would cover each other.
+    for (_, s) in all {
+        if signs.0.len() < 40 && signs.0.iter().all(|o| o.at.distance(s.at) > 30.0) {
+            signs.0.push(s);
+        }
     }
 }
 

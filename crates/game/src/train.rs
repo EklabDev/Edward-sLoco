@@ -8,7 +8,8 @@ use bevy::math::DVec3;
 use bevy::prelude::*;
 use sim::{Car, Lost, Pose, Rails, Train};
 use std::collections::HashSet;
-use track::{Kind, Sort, Vehicle, size};
+use track::{Kind, Shed, Solid, Sort, Vehicle, size};
+use world::city::{Look, Wagon};
 use world::{Command, Stock};
 
 pub const MOST: usize = 8;
@@ -43,6 +44,25 @@ pub struct Yard {
     pub runs: Vec<Run>,
     /// The one that the player drives or rides in, by its number.
     pub now: u32,
+    /// The train on the drawing board of the factories.
+    pub draft: Draft,
+}
+
+pub struct Draft {
+    pub made: Vec<Wagon>,
+    /// The vehicle that is being changed.
+    pub at: usize,
+}
+
+impl Default for Draft {
+    fn default() -> Self {
+        Self { made: (0..3).map(Wagon::usual).collect(), at: 0 }
+    }
+}
+
+/// Whether trains are built in this piece.
+pub fn factory(p: &Solid) -> bool {
+    matches!(p.kind, Kind::Station { .. }) && p.fields.shed == Shed::Factory && !p.fields.is_coaster()
 }
 
 impl Yard {
@@ -91,7 +111,15 @@ pub fn seats(run: &Run, car: usize) -> Vec<DVec3> {
         // In the first car, nobody is in front.
         return [(0.2, 5.2), (0.2, -5.2), (-0.26, 5.2), (-0.26, -5.2)].map(|(x, y)| DVec3::new(x * l, y, r + 18.5)).into();
     }
-    if car == 0 { vec![DVec3::new(-19.0, 6.5, r + 25.5)] } else { [(16.0, 6.5), (16.0, -6.5), (-12.0, 6.5), (-12.0, -6.5)].map(|(x, y)| DVec3::new(x, y, r + 22.5)).into() }
+    let look = run.stock.wagon(car).look;
+    if look.pulls() {
+        return vec![if look == Look::Steam { DVec3::new(-19.0, 6.5, r + 25.5) } else { DVec3::new(run.vehicle.length * 0.36, 5.0, r + 27.0) }];
+    }
+    // On top of the freight.
+    if look != Look::Coach {
+        return vec![DVec3::new(0.0, 0.0, r + if look == Look::Open { 24.0 } else { run.vehicle.height + 11.0 })];
+    }
+    [(16.0, 6.5), (16.0, -6.5), (-12.0, 6.5), (-12.0, -6.5)].map(|(x, y)| DVec3::new(x, y, r + 22.5)).into()
 }
 
 pub fn place(p: &Pose) -> Transform {
@@ -99,10 +127,11 @@ pub fn place(p: &Pose) -> Transform {
     Transform { translation: world::to_world(p.at), rotation: Quat::from_mat3(&Mat3::from_cols(x, y, x.cross(y))), ..default() }
 }
 
-fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, lay: Res<crate::lay::Lay>, time: Res<Time<Real>>) {
-    for a in asked.read() {
+fn ask(mut asked: ParamSet<(MessageReader<Ask>, MessageWriter<Ask>)>, mut yard: ResMut<Yard>, mut town: ResMut<Town>, lay: Res<crate::lay::Lay>, time: Res<Time<Real>>) {
+    let mut more = vec![];
+    for a in asked.p0().read().cloned().collect::<Vec<_>>() {
         let id = yard.run().map(|r| r.id);
-        match *a {
+        match a {
             Ask::Train(0) => {
                 if let Some(id) = id {
                     _ = town.city.apply(Command::Train(id, None));
@@ -113,7 +142,7 @@ fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<T
                 let under = r.train.as_ref().map(|t| t.piece());
                 // Where it is, or wherever there is room on its track.
                 match yard.room(&town, r.sort, under.into_iter().chain([r.stock.piece]).collect(), Some(r.id), n.min(MOST)) {
-                    Ok(piece) => _ = town.city.apply(Command::Train(r.id, Some(Stock { piece, cars: n.min(MOST), ..r.stock }))),
+                    Ok(piece) => _ = town.city.apply(Command::Train(r.id, Some(Stock { piece, cars: n.min(MOST), ..r.stock.clone() }))),
                     Err(e) => town.say(&time, e, true),
                 }
             }
@@ -124,23 +153,52 @@ fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<T
                     continue;
                 };
                 let sort = town.city.solved().sort(piece);
-                let cars = if sort == Sort::Coaster { 4 } else { 3 };
+                if sort != Sort::Coaster {
+                    // Out of the factory that is chosen, or one on this track, or
+                    // any other that has no train yet.
+                    let nets = town.city.networks();
+                    let mut all: Vec<u32> = town.city.solved().pieces.iter().filter(|p| factory(p)).map(|p| p.id).collect();
+                    all.retain(|p| nets.get(p) == nets.get(&piece) || yard.on(&town, *p).is_none());
+                    all.sort_by_key(|p| (!lay.chosen.contains(p), nets.get(p) != nets.get(&piece)));
+                    match all.first() {
+                        Some(p) => yard.build(&mut town, &time, *p),
+                        // A ring that was drawn by hand, for example, has no place
+                        // for a factory. Its trains start on the track.
+                        None if !yard.place(&town, piece) => match yard.room(&town, sort, vec![piece], None, yard.draft.made.len()) {
+                            Ok(p) => {
+                                yard.build(&mut town, &time, p);
+                                town.say(&time, "This track has no straight and level place for a factory, so the train starts right on the track.", false);
+                            }
+                            Err(e) => town.say(&time, e, true),
+                        },
+                        None => {
+                            town.say(&time, "Trains come out of a train factory. Click the track where it should stand.", false);
+                            more.push(Ask::Factory);
+                        }
+                    }
+                    continue;
+                }
+                let cars = 4;
                 // A roller coaster begins in its station.
                 let stations = town.city.solved().pieces.iter().filter(|p| sort == Sort::Coaster && matches!(p.kind, Kind::Station { .. })).map(|p| p.id);
                 let chosen = lay.chosen.contains(&piece).then_some(piece);
                 match yard.room(&town, sort, stations.chain(chosen).chain([piece]).collect(), None, cars) {
                     Ok(piece) => {
                         let id = town.city.next_train();
-                        if town.city.apply(Command::Train(id, Some(Stock { piece, cars, speed: 140.0 }))).is_ok() {
+                        if town.city.apply(Command::Train(id, Some(Stock { piece, cars, speed: 140.0, made: vec![] }))).is_ok() {
                             yard.now = id;
                         }
                     }
                     Err(e) => town.say(&time, e, true),
                 }
             }
+            Ask::Make(piece) => {
+                catch_up(&mut yard, &town);
+                yard.build(&mut town, &time, piece);
+            }
             Ask::NextTrain => yard.now = yard.next().unwrap_or(yard.now),
             Ask::Speed(v) => {
-                if let Some(t) = id.and_then(|id| town.city.trains().get(&id).copied()) {
+                if let Some(t) = id.and_then(|id| town.city.trains().get(&id).cloned()) {
                     // One slider, one step to undo.
                     _ = town.city.apply_in(Command::Train(id.unwrap(), Some(Stock { speed: v, ..t })), Some(u64::MAX));
                 }
@@ -153,6 +211,7 @@ fn ask(mut asked: MessageReader<Ask>, mut yard: ResMut<Yard>, mut town: ResMut<T
             _ => {}
         }
     }
+    more.into_iter().for_each(|a| _ = asked.p1().write(a));
 }
 
 /// The train on the track that is chosen is the one to drive.
@@ -167,6 +226,35 @@ fn pick(mut yard: ResMut<Yard>, town: Res<Town>, lay: Res<crate::lay::Lay>, mut 
 }
 
 impl Yard {
+    /// Whether a factory fits somewhere on the network of this piece.
+    fn place(&self, town: &Town, piece: u32) -> bool {
+        let (city, nets) = (&town.city, town.city.networks());
+        let here = |id: u32| nets.get(&id) == nets.get(&piece);
+        let kind = Kind::Station { length: track::Len::Units(2.0), sides: track::Sides::Both, platform: 15.0 };
+        let straight = |p: &&std::sync::Arc<Solid>| here(p.id) && matches!(p.kind, Kind::Straight { rise: 0.0, .. });
+        city.solved().open.iter().any(|e| here(e.0)) || city.solved().pieces.iter().filter(straight).any(|p| city.into_track(&kind, &default(), p.id, p.routes.first().map_or(0.0, |r| r.length() / 2.0), 0, None).is_some())
+    }
+
+    /// The train of the drawing board, out of this factory.
+    fn build(&mut self, town: &mut Town, time: &Time<Real>, piece: u32) {
+        let made = self.draft.made.clone();
+        if let Err(e) = self.make(town, piece, made.len()) {
+            return town.say(time, e, true);
+        }
+        let old = self.on(town, piece);
+        let id = old.unwrap_or_else(|| town.city.next_train());
+        let speed = old.and_then(|id| town.city.trains().get(&id)).map_or(140.0, |t| t.speed);
+        if let Err(e) = town.city.apply(Command::Train(id, Some(Stock { piece, cars: made.len(), speed, made }))) {
+            return town.say(time, e, true);
+        }
+        // It begins here, also if it is just like the one before.
+        if let Some(r) = self.runs.iter_mut().find(|r| r.id == id) {
+            (r.train, r.poses) = (None, vec![]);
+        }
+        (self.now, self.revision) = (id, u64::MAX);
+        town.say(time, if old.is_some() { "The new train leaves the factory, in the place of the old one." } else { "The train leaves the factory." }, false);
+    }
+
     fn make(&self, town: &Town, piece: u32, cars: usize) -> Result<Train, String> {
         let f = &town.city.solved().piece(piece).ok_or("That track is gone.")?.fields;
         let v = town.city.track().vehicle_on(f);
@@ -194,6 +282,10 @@ impl Yard {
 
     /// The next junction ahead of the train.
     pub fn junction(&self) -> Option<u32> {
+        self.ahead().map(|e| e.0)
+    }
+    /// The same, and the end where the train comes to it.
+    pub fn ahead(&self) -> Option<track::End> {
         self.train()?.junction(&self.rails)
     }
 
@@ -244,7 +336,7 @@ fn settle(yard: &mut Yard, town: &mut Town, commands: &mut Commands, real: &Time
     for (id, s) in city.trains() {
         if !yard.runs.iter().any(|r| r.id == *id) {
             let sort = if solved.sort(s.piece) == Sort::Coaster { Sort::Coaster } else { Sort::Rails };
-            yard.runs.push(Run { id: *id, stock: *s, sort, train: None, poses: vec![], vehicle: city.track().vehicle, up: 0.0, shown: vec![], told: None });
+            yard.runs.push(Run { id: *id, stock: s.clone(), sort, train: None, poses: vec![], vehicle: city.track().vehicle, up: 0.0, shown: vec![], told: None });
         }
     }
     yard.runs.sort_by_key(|r| r.id);
@@ -252,11 +344,14 @@ fn settle(yard: &mut Yard, town: &mut Town, commands: &mut Commands, real: &Time
     // One on each network. Those that are on their way already come first.
     let mut taken: HashSet<usize> = HashSet::new();
     for r in &mut yard.runs {
-        let s = city.trains()[&r.id];
+        let s = city.trains()[&r.id].clone();
         if (s.piece, s.cars) != (r.stock.piece, r.stock.cars) {
             (r.train, r.poses) = (None, vec![]);
             // Another end of the city, perhaps with another sort of track.
             r.sort = match solved.sort(s.piece) { Sort::Road => r.sort, sort => sort };
+        }
+        if s.made != r.stock.made {
+            gone.append(&mut r.shown);
         }
         r.stock = s;
         r.told = None;
@@ -321,6 +416,9 @@ pub fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut y
             // After a long pause, it does not try to catch up.
             t.step(rails, time.delta_secs_f64().min(0.05));
             r.poses = t.poses(rails);
+            if t.stored.take().is_some() {
+                town.say(&real, "The train is in the storage. Space, or the button Go, sends it out again.", false);
+            }
             if let Some(lost) = t.coast.as_mut().and_then(|c| c.lost.take()) && r.told != Some(lost) {
                 r.told = Some(lost);
                 let text = why(&town, lost);
@@ -333,8 +431,7 @@ pub fn run(mut commands: Commands, time: Res<Time>, real: Res<Time<Real>>, mut y
             for (i, p) in r.poses.iter().take(n).enumerate() {
                 let mut toy = match (r.sort, i) {
                     (Sort::Coaster, _) => wagon(&r.vehicle, r.up, i, r.id),
-                    (_, 0) => engine(&r.vehicle, r.up),
-                    _ => coach(&r.vehicle, r.up, i),
+                    _ => vehicle(&r.vehicle, r.up, r.stock.wagon(i)),
                 };
                 let lit = toy.glow().map(|g| meshes.add(g));
                 let new = commands.spawn((Mesh3d(meshes.add(toy.mesh())), MeshMaterial3d(paint.0.clone()), place(p))).id();
@@ -386,13 +483,15 @@ fn steam(time: Res<Time>, yard: Res<Yard>, mut steam: ResMut<Steam>, mut clouds:
     if steam.since > 0.16 {
         steam.since = 0.0;
         for (r, _) in yard.trains().filter(|(r, t)| r.sort == Sort::Rails && t.speed() > 10.0) {
-            let (Some(p), Steam { clouds: all, next, .. }) = (r.poses.first(), &mut *steam) else { continue };
-            *next = (*next + 1) % all.len();
-            if let Ok((mut c, mut t, mut v)) = clouds.get_mut(all[*next]) {
-                // Out of the top of the chimney.
-                let up = DVec3::new(r.vehicle.length / 2.0 - 6.0, 0.0, r.up + 32.0);
-                (c.0, *v) = (0.0, Visibility::Visible);
-                *t = Transform::from_translation(place(p).transform_point(world::to_world(up)));
+            for (_, p) in r.poses.iter().enumerate().filter(|(i, _)| r.stock.wagon(*i).look == Look::Steam) {
+                let Steam { clouds: all, next, .. } = &mut *steam;
+                *next = (*next + 1) % all.len();
+                if let Ok((mut c, mut t, mut v)) = clouds.get_mut(all[*next]) {
+                    // Out of the top of the chimney.
+                    let up = DVec3::new(r.vehicle.length / 2.0 - 6.0, 0.0, r.up + 32.0);
+                    (c.0, *v) = (0.0, Visibility::Visible);
+                    *t = Transform::from_translation(place(p).transform_point(world::to_world(up)));
+                }
             }
         }
     }
@@ -445,10 +544,22 @@ const CREAM: Color = Color::srgb(0.96, 0.9, 0.76);
 const GOLD: Color = Color::srgb(0.93, 0.68, 0.18);
 const WOOD: Color = Color::srgb(0.62, 0.42, 0.25);
 
-/// Wheels and the floor, with corner posts and a roof from `x[0]` to `x[1]`.
-fn body(v: &Vehicle, r: f64, x: [f64; 2], color: Color, roof: Color) -> Toy {
+fn vehicle(v: &Vehicle, r: f64, w: Wagon) -> Toy {
+    let color = crate::kit::color(w.color);
+    match w.look {
+        Look::Steam => engine(v, r, color),
+        Look::Diesel => diesel(v, r, color),
+        Look::Coach => coach(v, r, color),
+        Look::Boxcar => boxcar(v, r, color),
+        Look::Open => open(v, r, color),
+        Look::Tank => tank(v, r, color),
+    }
+}
+
+/// Wheels and what stands on them.
+fn chassis(v: &Vehicle, r: f64) -> Toy {
     let mut t = Toy::default();
-    let (l, w) = (v.length / 2.0, v.width / 2.0);
+    let l = v.length / 2.0;
     for a in [-v.base / 2.0, v.base / 2.0] {
         for y in [-1.0, 1.0] {
             t.rod(DVec3::new(a, y * 7.6, r + 4.0), DVec3::new(a, y * 9.6, r + 4.0), 4.0, DARK);
@@ -456,6 +567,15 @@ fn body(v: &Vehicle, r: f64, x: [f64; 2], color: Color, roof: Color) -> Toy {
         }
     }
     t.block([-l, l], [-6.5, 6.5], [r + 3.5, r + 7.0], DARK);
+    // To hold on to the next one.
+    t.block([-l - 2.5, l + 2.5], [-1.0, 1.0], [r + 4.5, r + 6.0], DARK);
+    t
+}
+
+/// A floor on wheels, with corner posts and a roof from `x[0]` to `x[1]`.
+fn body(v: &Vehicle, r: f64, x: [f64; 2], color: Color, roof: Color) -> Toy {
+    let mut t = chassis(v, r);
+    let w = v.width / 2.0;
     t.block([x[0], x[1]], [-w, w], [r + 7.0, r + 8.5], DARK);
     let (wall, top) = (r + 17.0, r + v.height - 2.0);
     for y in [-w, w - 1.2] {
@@ -466,17 +586,92 @@ fn body(v: &Vehicle, r: f64, x: [f64; 2], color: Color, roof: Color) -> Toy {
         }
     }
     t.block([x[0] - 1.5, x[1] + 1.5], [-w - 1.0, w + 1.0], [top, top + 2.0], roof);
-    // To hold on to the next one.
-    t.block([-l - 2.5, l + 2.5], [-1.0, 1.0], [r + 4.5, r + 6.0], DARK);
     t
 }
 
-fn engine(v: &Vehicle, r: f64) -> Toy {
+/// A long box with a cab at its front, and lamps at both ends.
+fn diesel(v: &Vehicle, r: f64, color: Color) -> Toy {
     let (l, w) = (v.length / 2.0, v.width / 2.0);
-    let mut t = body(v, r, [-l, -8.0], RED, DARK);
+    let mut t = chassis(v, r);
+    let top = r + v.height - 2.0;
+    t.block([-l, l], [-w, w], [r + 7.0, r + 8.5], DARK);
+    // The engine room, and a cab that somebody can look out of.
+    let cab = l * 0.42;
+    t.block([-l + 1.0, cab], [-w + 1.0, w - 1.0], [r + 8.5, top - 2.0], color);
+    t.block([-l + 1.0, cab], [-w + 0.7, w - 0.7], [r + 12.0, r + 14.5], CREAM);
+    for i in 0..3 {
+        t.rod(DVec3::new(-l * 0.65 + i as f64 * l * 0.35, 0.0, top - 2.0), DVec3::new(-l * 0.65 + i as f64 * l * 0.35, 0.0, top - 0.4), 3.2, DARK);
+    }
+    for y in [[-w, -w + 1.2], [w - 1.2, w]] {
+        t.block([cab, l], y, [r + 8.5, r + 18.0], color);
+        for x in [cab, l - 1.2] {
+            t.block([x, x + 1.2], y, [r + 18.0, top], color);
+        }
+    }
+    t.block([l - 1.2, l], [-w, w], [r + 8.5, r + 18.0], color);
+    t.block([cab - 1.0, l + 1.0], [-w - 0.6, w + 0.6], [top, top + 2.0], DARK);
+    for y in [-w + 1.5, w - 4.0] {
+        t.lamp([l, l + 0.7], [y, y + 2.5], [r + 10.0, r + 12.6], CREAM, CREAM);
+    }
+    t
+}
+
+/// A closed wagon with a sliding door on each side.
+fn boxcar(v: &Vehicle, r: f64, color: Color) -> Toy {
+    let (l, w) = (v.length / 2.0, v.width / 2.0);
+    let mut t = chassis(v, r);
+    let top = r + v.height - 3.0;
+    t.block([-l + 0.5, l - 0.5], [-w + 0.6, w - 0.6], [r + 7.0, top], color);
+    t.block([-l, l], [-w, w], [top, top + 1.8], DARK);
+    for y in [[-w, -w + 0.8], [w - 0.8, w]] {
+        t.block([-7.0, 7.0], y, [r + 8.5, top - 2.0], CREAM);
+        t.block([-9.0, 9.0], y, [top - 2.0, top - 1.0], DARK);
+        for x in [-l + 0.5, l - 2.0] {
+            t.block([x, x + 1.5], y, [r + 7.0, top], DARK);
+        }
+    }
+    t
+}
+
+/// A wagon without a roof, full of logs.
+fn open(v: &Vehicle, r: f64, color: Color) -> Toy {
+    let (l, w) = (v.length / 2.0, v.width / 2.0);
+    let mut t = chassis(v, r);
+    t.block([-l, l], [-w, w], [r + 7.0, r + 8.5], DARK);
+    for y in [[-w, -w + 1.3], [w - 1.3, w]] {
+        t.block([-l, l], y, [r + 8.5, r + 14.0], color);
+    }
+    for x in [[-l, -l + 1.3], [l - 1.3, l]] {
+        t.block(x, [-w, w], [r + 8.5, r + 14.0], color);
+    }
+    let a = (w - 1.5) / 3.0;
+    for (y, z) in [(-2.0 * a, a), (0.0, a), (2.0 * a, a), (-a, a * 2.7), (a, a * 2.7)] {
+        t.rod(DVec3::new(-l + 3.0, y, r + 8.5 + z), DVec3::new(l - 3.0, y, r + 8.5 + z), a, WOOD);
+    }
+    t
+}
+
+/// A round tank for milk or oil.
+fn tank(v: &Vehicle, r: f64, color: Color) -> Toy {
+    let (l, w) = (v.length / 2.0, v.width / 2.0);
+    let mut t = chassis(v, r);
+    let high = (w - 1.0).min((v.height - 11.0) / 2.0);
+    let mid = |x: f64| DVec3::new(x, 0.0, r + 7.5 + high);
+    t.block([-l, l], [-w + 2.0, w - 2.0], [r + 7.0, r + 8.5], DARK);
+    t.rod(mid(-l + 1.5), mid(l - 1.5), high, color);
+    for x in [-l * 0.6, l * 0.6] {
+        t.rod(mid(x - 0.8), mid(x + 0.8), high + 0.4, DARK);
+    }
+    t.rod(mid(0.0) + DVec3::Z * (high - 0.5), mid(0.0) + DVec3::Z * (high + 2.5), 3.0, GOLD);
+    t
+}
+
+fn engine(v: &Vehicle, r: f64, color: Color) -> Toy {
+    let (l, w) = (v.length / 2.0, v.width / 2.0);
+    let mut t = body(v, r, [-l, -8.0], color, DARK);
     let mid = |x: f64| DVec3::new(x, 0.0, r + 15.0);
-    t.block([-8.0, l], [-w + 3.0, w - 3.0], [r + 6.5, r + 8.0], RED);
-    t.rod(mid(-9.0), mid(l - 7.0), 7.5, RED);
+    t.block([-8.0, l], [-w + 3.0, w - 3.0], [r + 6.5, r + 8.0], color);
+    t.rod(mid(-9.0), mid(l - 7.0), 7.5, color);
     t.rod(mid(l - 7.0), mid(l - 1.0), 7.9, DARK);
     for x in [2.0, 14.0] {
         t.rod(mid(x), mid(x + 1.2), 7.8, GOLD);
@@ -486,16 +681,15 @@ fn engine(v: &Vehicle, r: f64) -> Toy {
     t.rod(up(l - 6.0, 29.0), up(l - 6.0, 31.0), 3.4, GOLD);
     t.rod(up(8.0, 21.0), up(8.0, 25.0), 3.0, GOLD);
     t.rod(mid(l - 1.0) + DVec3::Z * 3.0, mid(l + 0.8) + DVec3::Z * 3.0, 2.2, CREAM);
-    t.block([l - 1.0, l + 1.0], [-w + 1.0, w - 1.0], [r + 4.0, r + 7.5], RED);
+    t.block([l - 1.0, l + 1.0], [-w + 1.0, w - 1.0], [r + 4.0, r + 7.5], color);
     for y in [-w + 1.5, w - 4.0] {
         t.lamp([l + 0.8, l + 1.4], [y, y + 2.5], [r + 4.4, r + 7.0], CREAM, CREAM);
     }
     t
 }
 
-fn coach(v: &Vehicle, r: f64, i: usize) -> Toy {
+fn coach(v: &Vehicle, r: f64, color: Color) -> Toy {
     let l = v.length / 2.0;
-    let color = [Color::srgb(0.16, 0.42, 0.74), Color::srgb(0.2, 0.58, 0.36), Color::srgb(0.95, 0.62, 0.14)][(i - 1) % 3];
     let mut t = body(v, r, [-l, l], color, CREAM);
     let w = v.width / 2.0;
     for x in [-l, l - 1.2] {

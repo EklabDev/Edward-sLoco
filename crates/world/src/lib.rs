@@ -9,13 +9,15 @@ pub mod ground;
 pub mod land;
 mod nets;
 pub mod save;
+pub mod splice;
 mod stroke;
 
 pub use build::{Design, Prop, Thing, What};
-pub use city::{limit, City, MOST_CARS, Command, Laid, On, Put, Stock, Survey};
+pub use city::{limit, City, MOST_CARS, Command, Laid, On, Put, Stock, Survey, Turned};
 pub use clip::{Blueprint, Clip};
 pub use ground::{Ground, Wish};
 pub use land::{Dab, Land, Paint, Way};
+pub use splice::Splice;
 pub use stroke::stroke;
 use glam::{DVec3, Vec3};
 

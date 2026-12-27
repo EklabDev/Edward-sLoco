@@ -6,7 +6,7 @@ use crate::deck::Decks;
 use crate::ground::Ground;
 use crate::land::{Chunk, Dab, HIGHEST, LOWEST, Land};
 use crate::nets::Nets;
-use crate::{Design, Map, SCALE, Thing, What, to_world};
+use crate::{Design, Map, SCALE, Splice, Thing, What, to_world};
 use glam::{DVec3, Vec3};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,8 @@ pub enum On {
     End(End),
     /// At the far end of the piece before it, in the same command.
     Last,
+    /// At one of the ends of a piece in the same command.
+    Of(usize, usize),
 }
 
 /// A piece that is to be laid.
@@ -54,24 +56,79 @@ pub enum Put {
 
 /// A train: where it starts, its vehicles, and its speed in millimetres per
 /// second. Those of roller coasters are as fast as they roll.
-#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stock {
     pub piece: u32,
     pub cars: usize,
     pub speed: f64,
+    /// What its vehicles are. Those that are missing are the usual ones.
+    #[serde(default)]
+    pub made: Vec<Wagon>,
+}
+
+/// What a vehicle of a train is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Look {
+    Steam,
+    Diesel,
+    Coach,
+    Boxcar,
+    Open,
+    Tank,
+}
+
+impl Look {
+    pub const ALL: [Self; 6] = [Self::Steam, Self::Diesel, Self::Coach, Self::Boxcar, Self::Open, Self::Tank];
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Steam => "Steam engine",
+            Self::Diesel => "Diesel engine",
+            Self::Coach => "Coach",
+            Self::Boxcar => "Boxcar",
+            Self::Open => "Open wagon",
+            Self::Tank => "Tank wagon",
+        }
+    }
+    pub fn pulls(self) -> bool {
+        matches!(self, Self::Steam | Self::Diesel)
+    }
+}
+
+/// A vehicle, and its color by its number.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Wagon {
+    pub look: Look,
+    pub color: u8,
+}
+
+impl Wagon {
+    /// The usual vehicle at this place of a train.
+    pub fn usual(i: usize) -> Self {
+        if i == 0 { Self { look: Look::Steam, color: 6 } } else { Self { look: Look::Coach, color: [11, 9, 7][(i - 1) % 3] } }
+    }
+}
+
+impl Stock {
+    pub fn wagon(&self, i: usize) -> Wagon {
+        self.made.get(i).copied().unwrap_or_else(|| Wagon::usual(i))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Command {
     /// All of these pieces, or none.
     Lay(Vec<Laid>),
+    /// The same, in the place of other pieces.
+    Splice(Arc<Splice>),
     Remove(BTreeSet<u32>),
     /// Makes pieces into something else.
     Edit(Vec<(u32, Kind, Own)>),
     /// Puts down a copy.
     Place(Arc<Blueprint>, Put),
     Move(BTreeSet<u32>, Put),
-    /// Sets a junction to one of its ways.
+    /// Sets a junction to one of its ways. That is for the trains, like stop and
+    /// go: undo is for what was built, and leaves it alone.
     Switch(u32, usize),
     /// Puts a train on the track, changes it, or takes it away. A number that
     /// is not there yet is a new one.
@@ -127,7 +184,8 @@ type Change<T> = (Option<T>, Option<T>);
 struct Step {
     pieces: Vec<Change<Piece>>,
     things: Vec<Change<Thing>>,
-    switches: Option<[BTreeMap<u32, usize>; 2]>,
+    /// Of junctions that came or went.
+    switches: BTreeMap<u32, [Option<usize>; 2]>,
     trains: Option<[BTreeMap<u32, Stock>; 2]>,
     cars: Option<[u32; 2]>,
     /// Chunks of land by their place, and the water.
@@ -135,6 +193,15 @@ struct Step {
     water: Option<[i32; 2]>,
     /// Steps of the same stroke are undone together.
     stroke: Option<u64>,
+}
+
+/// What an undo or a redo did, for the player.
+pub struct Turned {
+    /// The change that was undone or done again.
+    pub text: String,
+    /// Pieces that are gone, and pieces, buildings and trees that are there now.
+    pub went: Vec<Piece>,
+    pub came: Vec<u32>,
 }
 
 /// The hour that a new city begins with.
@@ -289,7 +356,16 @@ impl City {
     /// The same, as part of a stroke: a slider that is being dragged is one
     /// step to undo.
     pub fn apply_in(&mut self, command: Command, stroke: Option<u64>) -> Result<Vec<u32>, String> {
+        let throws = matches!(command, Command::Switch(..));
         let (state, new) = self.changed(command)?;
+        if throws {
+            if state != self.state {
+                self.state = state;
+                self.laid += 1;
+                self.revision += 1;
+            }
+            return Ok(new);
+        }
         let pieces = differences(self.state.track.pieces.iter(), state.track.pieces.iter(), |p| p.id);
         let things = if Arc::ptr_eq(&self.state.things, &state.things) { vec![] } else { differences(self.state.things.values(), state.things.values(), |t| t.id) };
         for t in things.iter().filter_map(|d| d.1.as_ref()) {
@@ -323,14 +399,14 @@ impl City {
         let step = Step {
             pieces,
             things,
-            switches: (state.switches != self.state.switches).then(|| [self.state.switches.clone(), state.switches.clone()]),
+            switches: self.state.switches.keys().chain(state.switches.keys()).map(|k| (*k, [&self.state, &state].map(|s| s.switches.get(k).copied()))).filter(|s| s.1[0] != s.1[1]).collect(),
             trains: (state.trains != self.state.trains).then(|| [self.state.trains.clone(), state.trains.clone()]),
             cars: (state.cars != self.state.cars).then_some([self.state.cars, state.cars]),
             land: differing(self.state.land(), state.land()),
             water: (state.land().water != self.state.land().water).then_some([self.state.land().water, state.land().water]),
             stroke,
         };
-        self.laid += (!step.pieces.is_empty() || step.switches.is_some() || step.trains.is_some()) as u64;
+        self.laid += (!step.pieces.is_empty() || !step.switches.is_empty() || step.trains.is_some()) as u64;
         self.stood += !step.things.is_empty() as u64;
         self.state = state;
         if let Some(n) = nets {
@@ -358,16 +434,26 @@ impl City {
     }
     /// Takes back the last change. False if there is none.
     pub fn undo(&mut self) -> bool {
-        let Some(step) = self.done.pop() else { return false };
-        self.go(&step, false);
-        self.undone.push(step);
-        true
+        self.back().is_some()
     }
     pub fn redo(&mut self) -> bool {
-        let Some(step) = self.undone.pop() else { return false };
+        self.again().is_some()
+    }
+    /// Undo, and what it did.
+    pub fn back(&mut self) -> Option<Turned> {
+        let step = self.done.pop()?;
+        let turned = step.turned(&self.state.track, false);
+        self.go(&step, false);
+        self.undone.push(step);
+        Some(turned)
+    }
+    /// The same for redo.
+    pub fn again(&mut self) -> Option<Turned> {
+        let step = self.undone.pop()?;
+        let turned = step.turned(&self.state.track, true);
         self.go(&step, true);
         self.done.push(step);
-        true
+        Some(turned)
     }
 
     fn go(&mut self, step: &Step, on: bool) {
@@ -387,8 +473,15 @@ impl City {
             }
             self.stood += 1;
         }
-        if let Some(s) = &step.switches {
-            self.state.switches = s[on as usize].clone();
+        for (id, s) in &step.switches {
+            match s[on as usize] {
+                Some(w) => _ = self.state.switches.insert(*id, w),
+                None => _ = self.state.switches.remove(id),
+            }
+        }
+        // One that was set after it was laid.
+        for id in changes.iter().filter(|c| c.1.is_none()).filter_map(|c| Some(c.0.as_ref()?.id)) {
+            self.state.switches.remove(&id);
         }
         if let Some(t) = &step.trains {
             self.state.trains = t[on as usize].clone();
@@ -407,7 +500,7 @@ impl City {
             self.decks = Decks::new(self.nets.solved());
         }
         self.settle();
-        self.laid += (!changes.is_empty() || step.switches.is_some() || step.trains.is_some()) as u64;
+        self.laid += (!changes.is_empty() || !step.switches.is_empty() || step.trains.is_some()) as u64;
         self.revision += 1;
     }
 
@@ -428,6 +521,28 @@ impl City {
                     }
                 }
                 new = lay(&mut s.track, self.solved(), pieces)?;
+            }
+            Command::Splice(what) => {
+                let open = self.open_without(&what.gone);
+                let ends = what.laid.iter().flat_map(|l| [if let On::End(e) = l.on { Some(e) } else { None }, if let Kind::Link { to } = l.kind { Some(to) } else { None }]);
+                if ends.flatten().any(|e| !open.contains(&e)) || what.gone.iter().any(|id| s.track.piece(*id).is_none()) {
+                    return Err("The track there is not as it was.".into());
+                }
+                self.take(&mut s, &what.gone);
+                new = lay(&mut s.track, self.solved(), what.laid.clone())?;
+                // What hung on the old track hangs on the new one.
+                let now = |e: End| what.keep.iter().find(|k| k.0 == e).map(|k| End(new[k.1], k.2));
+                for old in &self.state.track.pieces {
+                    let on = old.on.and_then(|a| Some(Attach { to: now(a.to)?, ..a }));
+                    let to = if let Kind::Link { to } = old.kind { now(to) } else { None };
+                    if (on.is_some() || to.is_some()) && let Some(p) = s.track.piece_mut(old.id) {
+                        // The other end of a link may be gone for good.
+                        if old.on.is_some_and(|a| on.is_none() && what.gone.contains(&a.to.0)) || matches!(old.kind, Kind::Link { to: e } if to.is_none() && what.gone.contains(&e.0)) {
+                            continue;
+                        }
+                        *p = Piece { on: on.or(old.on), kind: to.map_or(old.kind.clone(), |to| Kind::Link { to }), ..old.clone() };
+                    }
+                }
             }
             Command::Remove(ids) => self.take(&mut s, &ids),
             Command::Edit(list) => {
@@ -552,7 +667,9 @@ impl City {
 
     /// What pieces would look like, and why they cannot be laid, if so. Takes
     /// as long as the new pieces need, however large the city is.
-    pub fn preview(&self, pieces: &[Laid]) -> (Vec<Arc<Solid>>, Result<(), String>) {
+    pub fn preview(&self, pieces: &[Laid], gone: &BTreeSet<u32>) -> (Vec<Arc<Solid>>, Result<(), String>) {
+        let without = (!gone.is_empty()).then(|| self.open_without(gone));
+        let open = without.as_ref().unwrap_or(&self.solved().open);
         // Only the ends that they touch, as short pieces of their own.
         let mut track = Track { pieces: vec![], next: 0, ..self.track().clone_empty() };
         let mut known: BTreeMap<End, End> = BTreeMap::new();
@@ -583,13 +700,13 @@ impl City {
         for l in &mut moved {
             let gone = || (vec![], Err("There is track at this end already.".into()));
             if let On::End(e) = &mut l.on {
-                match stand_in(*e).filter(|_| self.solved().open.contains(e)) {
+                match stand_in(*e).filter(|_| open.contains(e)) {
                     Some(k) => *e = k,
                     None => return gone(),
                 }
             }
             if let Kind::Link { to } = &mut l.kind {
-                match stand_in(*to).filter(|_| self.solved().open.contains(to)) {
+                match stand_in(*to).filter(|_| open.contains(to)) {
                     Some(k) => *to = k,
                     None => return gone(),
                 }
@@ -794,14 +911,23 @@ impl City {
     /// Pieces that join two open ends that belong together: ordinary ones if
     /// they fit, or one that bends. From one end, or from wherever it is best.
     pub fn close(&self, from: Option<End>) -> Result<Vec<Laid>, String> {
+        let (a, b) = self.pair(from)?;
+        self.join(a, b)
+    }
+    /// The same, as what to do about it.
+    pub fn closing(&self, from: Option<End>) -> Result<Command, String> {
+        let (a, b) = self.pair(from)?;
+        self.joined(a, b)
+    }
+
+    fn pair(&self, from: Option<End>) -> Result<(End, End), String> {
         let s = self.solved();
         let near = |a: End| {
             let p = s.port(a)?;
             let far = |b: End| s.port(b).map_or(f64::MAX, |q| p.pos.distance(q.pos) + between(p.yaw + 180.0, q.yaw).abs());
             s.open.iter().copied().filter(|b| b.0 != a.0 && s.sort(b.0) == s.sort(a.0)).min_by(|x, y| far(*x).total_cmp(&far(*y))).map(|b| (a, b))
         };
-        let (a, b) = from.filter(|e| s.open.contains(e)).and_then(near).or_else(|| self.track().nearest_gap(s)).ok_or("There are no two open ends to join.")?;
-        self.join(a, b)
+        from.filter(|e| s.open.contains(e)).and_then(near).or_else(|| self.track().nearest_gap(s)).ok_or("There are no two open ends to join.".into())
     }
 
     pub fn join(&self, a: End, b: End) -> Result<Vec<Laid>, String> {
@@ -827,7 +953,12 @@ impl City {
         let half: Vec<Kind> = [straight(4.0, 50.0), straight(2.0, 0.0), straight(4.0, -50.0)].into_iter().chain((0..6).map(|_| curve())).collect();
         let back: Vec<Kind> = [straight(2.0, 0.0), straight(4.0, 0.0), straight(4.0, 0.0)].into_iter().chain((0..6).map(|_| curve())).collect();
         let start = On::Ground(DVec3::new(-800.0, -360.0, 0.0), 0.0);
-        half.into_iter().chain(back).enumerate().map(|(i, kind)| Laid::new(kind, Own::new(), if i == 0 { start } else { On::Last })).collect()
+        let mut all: Vec<Laid> = half.into_iter().chain(back).enumerate().map(|(i, kind)| Laid::new(kind, Own::new(), if i == 0 { start } else { On::Last })).collect();
+        // A factory for the train, and a station where it stops.
+        let hall = |length: f64, platform: f64, sides| Kind::Station { length: Len::Units(length), sides, platform };
+        (all[9].kind, all[9].own) = (hall(2.0, 15.0, track::Sides::Both), Own::from_iter([("shed".to_string(), "factory".into())]));
+        all[11].kind = hall(4.0, 40.0, track::Sides::Right);
+        all
     }
 }
 
@@ -875,7 +1006,7 @@ fn mixes(track: &Track, p: &Piece) -> Result<(), String> {
 /// The fields that make track look the way it does, without its shape and
 /// without what it does to trains.
 pub fn looks(own: &Own) -> Own {
-    own.iter().filter(|(k, _)| !matches!(k.as_str(), "radius" | "angle" | "tilt" | "drive" | "pace")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    own.iter().filter(|(k, _)| !matches!(k.as_str(), "radius" | "angle" | "tilt" | "drive" | "pace" | "shed")).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 fn lay(track: &mut Track, solved: &Solved, pieces: Vec<Laid>) -> Result<Vec<u32>, String> {
@@ -895,6 +1026,7 @@ fn lay(track: &mut Track, solved: &Solved, pieces: Vec<Laid>) -> Result<Vec<u32>
                 }
                 (Some(Attach { to: e, mine: lane * ends + mine }), DVec3::ZERO, 0.0)
             }
+            On::Of(i, end) => (Some(Attach { to: End(*new.get(i).ok_or("There is no piece before it.")?, end), mine: l.mine }), DVec3::ZERO, 0.0),
             On::Last => (Some(Attach { to: End(*new.last().ok_or("There is no piece before it.")?, 1), mine: 0 }), DVec3::ZERO, 0.0),
         };
         let id = track.add(l.kind, on, at, yaw);
@@ -934,6 +1066,41 @@ fn differences<'a, T: Clone + PartialEq + 'a>(old: impl Iterator<Item = &'a T>, 
 }
 
 impl Step {
+    fn turned(&self, track: &Track, on: bool) -> Turned {
+        // All of it as it was done, from the first to the second.
+        let new: Vec<&Piece> = self.pieces.iter().filter(|c| c.0.is_none()).filter_map(|c| c.1.as_ref()).collect();
+        let old: Vec<&Piece> = self.pieces.iter().filter(|c| c.1.is_none()).filter_map(|c| c.0.as_ref()).collect();
+        let other: Vec<&Piece> = self.pieces.iter().filter(|c| c.0.is_some()).filter_map(|c| c.1.as_ref()).collect();
+        let stood: Vec<&Thing> = self.things.iter().filter(|c| c.0.is_none()).filter_map(|c| c.1.as_ref()).collect();
+        let fell: Vec<&Thing> = self.things.iter().filter(|c| c.1.is_none()).filter_map(|c| c.0.as_ref()).collect();
+        let reworked: Vec<&Thing> = self.things.iter().filter(|c| c.0.is_some()).filter_map(|c| c.1.as_ref()).collect();
+        let names = |p: &[&Piece], t: &[&Thing]| match (p, t) {
+            ([p], []) => track.name(p),
+            ([], [t]) => t.name().to_string(),
+            _ => format!("{} pieces", p.len() + t.len()),
+        };
+        // Of what goes into track that was there, the piece that is new.
+        let fork: Vec<&Piece> = new.iter().copied().filter(|p| track.ends(p) > 2).collect();
+        let text = if !new.is_empty() || !stood.is_empty() {
+            format!("laying {}", if !old.is_empty() && fork.len() == 1 { track.name(fork[0]) } else { names(&new, &stood) })
+        } else if !old.is_empty() || !fell.is_empty() {
+            format!("removing {}", names(&old, &fell))
+        } else if !other.is_empty() || !reworked.is_empty() {
+            format!("a change of {}", names(&other, &reworked))
+        } else if let Some([a, b]) = &self.trains {
+            if a.len() < b.len() { "putting a train on the track" } else if a.len() > b.len() { "putting a train away" } else { "a change of a train" }.to_string()
+        } else if self.cars.is_some() {
+            "the number of cars".to_string()
+        } else if self.water.is_some() {
+            "the height of the water".to_string()
+        } else {
+            "a change of the land".to_string()
+        };
+        let (came, went) = if on { (&new, &old) } else { (&old, &new) };
+        let things = if on { &stood } else { &fell };
+        Turned { text, went: went.iter().map(|p| (*p).clone()).collect(), came: came.iter().map(|p| p.id).chain(things.iter().map(|t| t.id)).collect() }
+    }
+
     /// Goes on with a step that came right after it.
     fn join(&mut self, next: Step) {
         fn join<T>(all: &mut Vec<Change<T>>, next: Vec<Change<T>>, id: impl Fn(&T) -> u32) {
@@ -947,8 +1114,8 @@ impl Step {
         }
         join(&mut self.pieces, next.pieces, |p| p.id);
         join(&mut self.things, next.things, |t| t.id);
-        if let Some([a, b]) = next.switches {
-            self.switches = Some([self.switches.take().map_or(a, |s| { let [a, _] = s; a }), b]);
+        for (id, [a, b]) in next.switches {
+            self.switches.entry(id).and_modify(|s| s[1] = b).or_insert([a, b]);
         }
         if let Some([a, b]) = next.trains {
             self.trains = Some([self.trains.take().map_or(a, |t| { let [a, _] = t; a }), b]);
@@ -1009,7 +1176,7 @@ mod tests {
         assert!(c.apply(one(straight(0.0), deep)).unwrap_err().contains("deep"));
         assert_eq!((c.revision(), c.track().pieces.len()), (0, 0));
         // It can still be looked at.
-        let (seen, why) = c.preview(&[Laid::new(straight(0.0), Own::new(), edge)]);
+        let (seen, why) = c.preview(&[Laid::new(straight(0.0), Own::new(), edge)], &BTreeSet::new());
         assert!(seen.len() == 1 && why.is_err());
         // An end only holds one piece.
         let id = c.apply(one(straight(0.0), MIDDLE)).unwrap()[0];
@@ -1064,7 +1231,7 @@ mod tests {
         };
         let mut saw = vec![c.state.clone()];
         let houses: Vec<Arc<Design>> = crate::build::ready().into_iter().flatten().map(Arc::new).collect();
-        let mut kinds = [0; 13];
+        let mut kinds = [0; 14];
         for turn in 0..600 {
             let ids: Vec<u32> = c.track().pieces.iter().map(|p| p.id).chain(c.things().keys().copied()).collect();
             let mut some = |n: usize| -> BTreeSet<u32> { if ids.is_empty() { BTreeSet::new() } else { (0..n).map(|_| ids[dice(ids.len())]).collect() } };
@@ -1073,7 +1240,7 @@ mod tests {
             let yaw = dice(24) as f64 * 15.0;
             let end = (!c.solved().open.is_empty()).then(|| c.solved().open[dice(c.solved().open.len())]);
             let kind = [straight(0.0), Kind::Curve { left: true, rise: 0.0 }, Kind::Curve { left: false, rise: 20.0 }, Kind::Junction { fork: Fork::Left, length: Len::Units(1.0) }][dice(4)].clone();
-            let which = dice(13);
+            let which = dice(14);
             let command = match (which, one, end) {
                 (0, ..) => one_of(kind, On::Ground(spot, yaw)),
                 (1, _, Some(e)) => one_of(kind, On::End(e)),
@@ -1096,26 +1263,35 @@ mod tests {
                     Command::Rework(some, houses[dice(houses.len())].clone())
                 }
                 (10, ..) => Command::Cars(dice(50) as u32),
+                (13, Some(i), _) => {
+                    let fork = Kind::Junction { fork: [Fork::Left, Fork::Right][dice(2)], length: Len::Units(1.0) };
+                    let at = end.filter(|_| dice(3) == 0).map(|e| c.fit(&fork, &Own::new(), e, dice(4)));
+                    let Some(s) = at.or_else(|| c.into_track(&fork, &Own::new(), i, dice(600) as f64, dice(4), None)) else { continue };
+                    s.command()
+                }
                 (8, ..) => Command::Water(dice(20) as f32 - 10.0),
                 _ => continue,
             };
             let command = if turn % 50 == 49 { c.close(None).map(Command::Lay).unwrap_or(command) } else { command };
-            let before = c.state.clone();
+            let (before, throws) = (c.state.clone(), matches!(command, Command::Switch(..)));
             if c.apply(command).is_err() {
                 assert!(c.state == before);
                 continue;
             }
             if c.state != before {
+                // Switches are for the trains, and no step to undo.
+                if throws { saw.pop(); }
                 saw.push(c.state.clone());
                 kinds[which] += 1;
             }
+            assert!(c.switches().keys().all(|k| c.track().piece(*k).is_some()));
             afresh(&c);
         }
         assert!(kinds.iter().all(|n| *n > 5), "{kinds:?}");
-        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.switches == b.switches && a.trains == b.trains && a.cars == b.cars && a.things == b.things && a.land == b.land;
+        let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.trains == b.trains && a.cars == b.cars && a.things == b.things && a.land == b.land;
         for s in saw.iter().rev().skip(1) {
             assert!(c.undo());
-            assert!(same(&c.state, s));
+            assert!(same(&c.state, s) && c.switches().keys().all(|k| c.track().piece(*k).is_some()));
         }
         assert!(!c.undo() && c.track().pieces.is_empty() && c.things().is_empty());
         for s in saw.iter().skip(1) {
@@ -1364,11 +1540,11 @@ mod tests {
         let new = |kind, on| Laid::new(kind, road(1), on);
         // Neither attached, nor by coming near.
         let l = new(straight(0.0), On::End(End(rail, 1)));
-        assert!(c.preview(std::slice::from_ref(&l)).1.unwrap_err().contains("do not go on in each other"));
+        assert!(c.preview(std::slice::from_ref(&l), &BTreeSet::new()).1.unwrap_err().contains("do not go on in each other"));
         assert!(c.apply(Command::Lay(vec![l])).is_err());
         let near = c.apply(Command::Lay(vec![new(straight(0.0), On::Ground(DVec3::X * 640.0, 0.0))])).unwrap()[0];
         assert_eq!((c.solved().joints.len(), c.solved().open.len()), (0, 4));
-        assert!(c.close(None).is_err() && c.apply(Command::Train(1, Some(Stock { piece: near, cars: 1, speed: 100.0 }))).is_err());
+        assert!(c.close(None).is_err() && c.apply(Command::Train(1, Some(Stock { piece: near, cars: 1, speed: 100.0, made: vec![] }))).is_err());
         let clip = Clip::new(c.copy(&set(&[near])).0, c.track());
         assert!(c.snap(&clip, DVec3::X * 960.0, 0.0, &set(&[near]), 200.0).is_none());
         // A street all around closes like track does, and nothing is wrong with it.
@@ -1396,7 +1572,7 @@ mod tests {
         for e in c.solved().open.clone() {
             for mine in 0..2 {
                 let l = Laid { on: On::End(e), mine, ..two(Kind::Curve { left: true, rise: 0.0 }) };
-                let (seen, fine) = c.preview(std::slice::from_ref(&l));
+                let (seen, fine) = c.preview(std::slice::from_ref(&l), &BTreeSet::new());
                 fine.unwrap();
                 let id = c.apply(Command::Lay(vec![l])).unwrap()[0];
                 let real = c.solved().piece(id).unwrap();

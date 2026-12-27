@@ -38,17 +38,23 @@ on Straight
 click
 on Length 8
 click
-over -48 -9.6
+over -62 -9.6
 key Enter
 expect pieces 9
 key Escape
 wait 1
+# Its factory goes into the straight track.
+key KeyT
+over -47 -9.6
+wait 0.3
+click
 key KeyT
 wait 6
 expect cars 3
 expect moving
 expect going 5
 shot target/play/roads-2-cars.png
+over -20 10
 scroll 8
 wait 1.5
 shot target/play/roads-3-close.png
@@ -80,6 +86,6 @@ expect pieces 0
 expect autos 0
 cmd KeyZ
 wait 3
-expect pieces 9
+expect pieces 11
 expect same
 expect going 1

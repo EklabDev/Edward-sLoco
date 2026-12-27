@@ -1,0 +1,43 @@
+# The keys that move the view: also when the system keeps it to itself that one was let go.
+wait 1
+expect still
+finger KeyW down
+down KeyW
+wait 0.4
+expect sliding
+# Let go, and nobody tells the game.
+finger KeyW up
+wait 1.2
+expect still
+up KeyW
+# As usual.
+finger KeyD down
+down KeyD
+wait 0.3
+expect sliding
+up KeyD
+finger KeyD up
+wait 1.2
+expect still
+# Where the system says nothing, keys work too.
+down KeyA
+wait 0.3
+expect sliding
+up KeyA
+wait 1.2
+# Cmd+D is for what is chosen.
+down SuperLeft
+down KeyD
+wait 0.3
+expect still
+up KeyD
+up SuperLeft
+# Tab does not take the keys away.
+key Tab
+wait 0.3
+down KeyW
+wait 0.3
+expect sliding
+up KeyW
+wait 1.2
+expect still

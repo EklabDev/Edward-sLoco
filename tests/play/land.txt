@@ -64,6 +64,11 @@ expect mouths 2
 key Escape
 wait 0.7
 shot target/play/land-3-railway.png
+# Its factory goes into the straight track.
+key KeyT
+over -74 0
+wait 0.3
+click
 key KeyT
 key KeyF
 wait 1
@@ -75,6 +80,7 @@ shot target/play/land-6-tunnel.png
 key Escape
 wait 1
 # The land is as it was without the track.
+cmd KeyZ
 cmd KeyZ
 cmd KeyZ
 cmd KeyZ

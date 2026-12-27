@@ -164,7 +164,7 @@ mod tests {
         c.apply(Command::Remove([ids[4]].into())).unwrap();
         c.apply(Command::Lay(c.close(None).unwrap())).unwrap();
         c.apply(Command::Switch(ids[0], 1)).unwrap();
-        c.apply(Command::Train(1, Some(Stock { piece: ids[2], cars: 3, speed: 140.0 }))).unwrap();
+        c.apply(Command::Train(1, Some(Stock { piece: ids[2], cars: 3, speed: 140.0, made: vec![] }))).unwrap();
         for (x, by) in [(0.0, 12.0), (150.0, -9.0)] {
             c.apply(Command::Dab(Dab { at: Vec2::new(x, 40.0), radius: 45.0, way: Way::Raise(by) })).unwrap();
         }
@@ -180,7 +180,7 @@ mod tests {
         let ride = |kind, more: &[(&str, Value)]| Laid::new(kind, more.iter().map(|(k, v)| (k.to_string(), v.clone())).chain([("coaster".to_string(), "tube".into())]).collect(), On::Last);
         let first = Laid { on: On::Ground(glam::DVec3::new(-1500.0, 1800.0, 0.0), 0.0), ..ride(Kind::Station { length: Len::Units(3.0), sides: track::Sides::Left, platform: 40.0 }, &[]) };
         let ids = c.apply(Command::Lay(vec![first, ride(Kind::Loop { radius: 70.0, shift: 40.0 }, &[]), ride(Kind::Straight { length: Len::Units(3.0), rise: 100.0 }, &[("drive", "lift".into()), ("pace", 7.0.into())])])).unwrap();
-        c.apply(Command::Train(2, Some(Stock { piece: ids[0], cars: 4, speed: 140.0 }))).unwrap();
+        c.apply(Command::Train(2, Some(Stock { piece: ids[0], cars: 4, speed: 140.0, made: vec![] }))).unwrap();
         c.hour = 21.5;
         // Two houses that look the same, and a tree.
         let at = |what, x: f64| Thing { id: 0, what, at: glam::DVec3::X * x, yaw: 30.0 };

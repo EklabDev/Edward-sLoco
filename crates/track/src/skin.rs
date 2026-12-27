@@ -128,6 +128,7 @@ pub fn piece(solid: &Solid) -> Skin {
     }
     let Some(r) = solid.routes.first().filter(|r| r.spots.len() > 1) else { return out };
     match &solid.kind {
+        Kind::Station { .. } if f.shed != crate::Shed::None => out.shed(r, f),
         Kind::Station { sides, platform, .. } => {
             for k in [(*sides != Sides::Right).then_some(1.0), (*sides != Sides::Left).then_some(-1.0)].into_iter().flatten() {
                 out.platform(r, f, k, *platform);
@@ -239,6 +240,45 @@ impl Skin {
         for i in 0..=n {
             let s = r.spot(from + 4.0 + (to - from - 8.0) * i as f64 / n as f64);
             self.block(&s, 1.2, &across(wide * 0.6, wide * 0.6 + 2.4, y, y + 34.0), Part::Trim);
+        }
+    }
+}
+
+impl Skin {
+    /// A long building that trains go through. Its sides are open in the middle,
+    /// so that the train in it can be seen.
+    fn shed(&mut self, r: &crate::Route, f: &Fields) {
+        let factory = f.shed == crate::Shed::Factory;
+        let (y, l) = (size::running(f), r.length());
+        let near = (f.half() - f.width / 2.0 + PLATFORM[0]).max(f.half()) + 3.0;
+        let wall = if factory { Part::Stone } else { Part::Tie };
+        let (low, high) = if factory { (y + 13.0, y + 50.0) } else { (y + 9.0, y + 44.0) };
+        let inner = r.part(l * 0.02, l * 0.98);
+        for k in [-1.0, 1.0] {
+            let side = |a: f64, b: f64, from: f64, to: f64| { let (a, b) = (k * (near + a), k * (near + b)); rect([a.min(b), a.max(b)], [from, to]) };
+            self.sweep(&inner, &side(0.0, 3.0, 0.0, low), wall);
+            self.sweep(&inner, &side(-0.5, 3.5, low, low + 1.5), Part::Trim);
+            self.sweep(&inner, &side(0.0, 3.0, high - 8.0, high), wall);
+            let n = (l / 55.0).round().max(1.0) as usize;
+            for i in 0..=n {
+                self.block(&r.spot(l * 0.02 + 2.0 + (l * 0.96 - 4.0) * i as f64 / n as f64), 2.0, &side(-0.4, 3.4, low, high - 8.0), Part::Trim);
+            }
+        }
+        let wide = near + 6.0;
+        if factory {
+            // A flat roof with windows on top, and two chimneys beside it.
+            self.sweep(&r.part(0.0, l), &rect([-wide, wide], [high, high + 3.0]), Part::Roof);
+            let n = (l / 80.0).round().max(1.0) as usize;
+            for i in 0..n {
+                self.block(&r.spot(l * (i as f64 + 0.5) / n as f64), 13.0, &[DVec2::new(-near * 0.8, high + 3.0), DVec2::new(near * 0.8, high + 3.0), DVec2::new(0.0, high + 14.0)], Part::Trim);
+            }
+            for at in [0.2, 0.36] {
+                let s = r.spot(l * at);
+                self.block(&s, 4.5, &rect([near + 4.0, near + 13.0], [0.0, high + 34.0]), Part::Stone);
+                self.block(&s, 5.2, &rect([near + 3.3, near + 13.7], [high + 34.0, high + 38.0]), Part::Stop);
+            }
+        } else {
+            self.sweep(&r.part(0.0, l), &[DVec2::new(-wide, high), DVec2::new(wide, high), DVec2::new(0.0, high + 15.0)], Part::Roof);
         }
     }
 }

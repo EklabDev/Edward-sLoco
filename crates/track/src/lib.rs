@@ -104,6 +104,19 @@ impl Drive {
     }
 }
 
+/// What a station is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Shed {
+    /// People get in and out, so trains wait for them.
+    #[default]
+    None,
+    /// Trains are built in it and start from it.
+    Factory,
+    /// Trains stay in it until they are sent out.
+    Storage,
+}
+
 /// Everything that can be set for the whole track, or for one piece.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
@@ -138,6 +151,7 @@ pub struct Fields {
     /// to be. Zero is the usual speed.
     pub drive: Drive,
     pub pace: f64,
+    pub shed: Shed,
 }
 
 impl Default for Fields {
@@ -321,6 +335,7 @@ impl System {
             cars: 0,
             drive: Drive::None,
             pace: 0.0,
+            shed: Shed::None,
         };
         let coaster = Fields {
             section: Section::Tube,
@@ -843,6 +858,8 @@ impl Track {
             (_, Kind::Straight { rise, .. }) if f.is_coaster() => return format!("Coaster track{}", hill(*rise)),
             (_, Kind::Bridge { height, .. }) if f.is_coaster() => return format!("Hill, {:.0} m high", height * 0.087),
             (_, Kind::Station { .. }) if f.is_coaster() => return "Coaster station".into(),
+            (_, Kind::Station { .. }) if f.shed == Shed::Factory => return "Train factory".into(),
+            (_, Kind::Station { .. }) if f.shed == Shed::Storage => return "Train storage".into(),
             _ => {}
         }
         match &p.kind {
