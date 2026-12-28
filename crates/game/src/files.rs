@@ -49,6 +49,8 @@ pub const SCALES: [f32; 2] = [0.8, 1.6];
 pub struct Settings {
     pub volume: f32,
     pub mute: bool,
+    /// How loud the music is, as a part of that.
+    pub music: f32,
     /// The whole screen, and in step with it.
     pub full: bool,
     pub vsync: bool,
@@ -60,6 +62,8 @@ pub struct Settings {
     /// How fast the view turns, and whether up and down are the other way.
     pub turn: f32,
     pub flip: bool,
+    /// Whether the other ways of junctions are shown.
+    pub blue: bool,
     /// The player knows the first steps, or does not want to see them.
     pub learnt: bool,
     /// The achievements that were earned.
@@ -76,7 +80,7 @@ pub struct Settings {
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { volume: 0.7, mute: false, full: false, vsync: true, shadows: 2, smooth: true, scale: 1.0, turn: 1.0, flip: false, learnt: false, won: default(), shared: default(), silent: false, open: false }
+        Self { volume: 0.7, mute: false, music: 0.7, full: false, vsync: true, shadows: 2, smooth: true, scale: 1.0, turn: 1.0, flip: false, blue: true, learnt: false, won: default(), shared: default(), silent: false, open: false }
     }
 }
 
@@ -86,6 +90,7 @@ impl Settings {
     fn sound(mut self) -> Self {
         let within = |v: f32, low, high, usual| if v.is_finite() { v.clamp(low, high) } else { usual };
         self.volume = within(self.volume, 0.0, 1.0, 0.7);
+        self.music = within(self.music, 0.0, 1.0, 0.7);
         self.scale = within(self.scale, SCALES[0], SCALES[1], 1.0);
         self.turn = within(self.turn, 0.2, 3.0, 1.0);
         self.shadows = self.shadows.min(2);
@@ -297,6 +302,10 @@ fn ask(mut asked: MessageReader<Ask>, mut town: ResMut<Town>, folder: Res<Folder
             Ask::New(size) => Map::new(*size).map(|m| {
                 open(&mut town, &mut lay, City::new(m));
                 "A new city.".into()
+            }),
+            Ask::Model(i) => world::models::model(*i).map(|c| {
+                open(&mut town, &mut lay, c);
+                format!("{}. Save it to make it your own.", world::models::ALL[*i].0)
             }),
             Ask::Keep(name) => proper(name).and_then(|name| {
                 // The building that is open, or what is chosen.

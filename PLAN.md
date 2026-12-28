@@ -22,11 +22,13 @@ A 3D sandbox on a bounded map. You shape the land, lay track and road, put up bu
 | CAM-2 | Seat view: click a vehicle and ride in it, look around, change seat or vehicle | 1 |
 | TRK-1 | Lay rail track piece by piece, or drag a free path | 1 |
 | TRK-2 | Pop-up track editor: a floating window with pieces, junctions, slope, lean, gauge and lanes | 2 |
-| TRK-3 | Junctions with switches the player can set, and help to close a circuit | 2 |
+| TRK-3 | Junctions where every point can be set alone, by hand or automatic, and help to close a circuit | 2 |
 | TRN-1 | Train factories: build a train from engines and wagons, and it starts from there | After 7 |
 | TRN-2 | Trains stop at stations, and stay in storages until they are sent out | After 7 |
+| TRN-3 | Many trains on one track. They find the way to a factory or a storage, and leave the map only in a factory | After 7 |
+| CITY-1 | Three model cities like toy train sets | After 7 |
 | TOOL-1 | Toolbox as a tree of sections that begins closed, with pictures and a search in one section or in all. Drag a piece into the world and drop it | 2 |
-| TOOL-2 | Select by click, box or whole connected track. Move, turn, recolor, delete | 2 |
+| TOOL-2 | Select by click, one after the other, box or whole connected track. Move together, bridge the gap between two exactly, a menu on the right button, turn, recolor, delete | 2 |
 | TOOL-3 | Copy, cut, paste and duplicate any selection, with a preview before placing. Place it many times in a row | 2 |
 | TOOL-4 | Undo and redo for everything | 2 |
 | TOOL-5 | Save a selection as a blueprint in your own toolbox | 2 |
@@ -98,7 +100,7 @@ EKCAD works in millimetres with Z up. Bevy uses metres with Y up. The game treat
 | Steam | `steamworks` 0.13 behind our own small wrapper | `bevy-steamworks` still targets Bevy 0.19 |
 | Move and turn handles | Our own | `transform-gizmo-bevy` also still targets 0.19, and we need snapping to track ends anyway |
 | Vehicle movement | Our own, along the track | Vehicles follow a line. A physics engine adds cost and derailments. `avian3d` 0.8 supports 0.20 if we want loose objects later |
-| Sound | Bevy's own, with sounds made by our code | Loops whose loudness and speed change are all we need, so `bevy_kira_audio` was left out. No files, so no licenses to track |
+| Sound | Bevy's own, with sounds made by our code | Loops whose loudness and speed change are all we need, so `bevy_kira_audio` was left out. No files, so no licenses to track. The music is written by code too, a new piece every time |
 
 **Bevy or Godot with Rust?** Godot has a finished visual editor and a stronger interface toolkit. But our main work is a custom in-game editor and generated meshes, where Godot's editor helps less, and all code would cross between two systems. I recommend Bevy. Its cost is a breaking release every few months, so we pin the version and upgrade only between stages.
 
@@ -128,7 +130,7 @@ Four rules that are expensive to add later:
 
 - **Map:** square and bounded, 1 km by default and 2 km at most. The edge looks like the edge of a model table.
 - **Terrain:** a height grid with 1 m cells, in chunks of 64 × 64, so a brush rebuilds only the chunks it touches. Track and road add a separate layer on top of your sculpting, so removing a track brings the old land back. A tunnel is a hole in the terrain plus a tunnel mesh. No caves or overhangs.
-- **Trains:** follow the solved route, each bogie separately. Track is divided into blocks, and one train may be in a block.
+- **Trains:** follow the solved route, each bogie separately. Trains keep a distance, and one at a time may be on a junction.
 - **Cars:** follow lanes, keep their distance and give way at junctions. Simple on purpose.
 - **Coasters:** speed comes from height, friction, lifts and brakes, calculated along the track.
 - **Buildings:** a group of pieces on a grid. When you close the editor, the pieces are merged into one mesh so a large city stays fast.

@@ -4,7 +4,7 @@ use crate::Thing;
 use crate::city::State;
 use glam::DVec3;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use track::{Kind, Piece, Point, Solid, Solved, Track};
 
 /// Pieces around their own middle. Copies, blueprints and what is shared with
@@ -12,8 +12,10 @@ use track::{Kind, Piece, Point, Solid, Solved, Track};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Blueprint {
     pub pieces: Vec<Piece>,
+    #[serde(default, with = "crate::city::pairs")]
+    pub switches: crate::Switches,
     #[serde(default)]
-    pub switches: BTreeMap<u32, usize>,
+    pub auto: BTreeSet<track::End>,
     /// Buildings, trees and the like. Saved in their own way.
     #[serde(skip)]
     pub things: Vec<Thing>,
@@ -41,7 +43,7 @@ impl Blueprint {
         });
         pieces.iter_mut().filter(|p| p.on.is_none()).for_each(|p| p.at -= middle);
         things.iter_mut().for_each(|t| t.at = (t.at - middle).with_z(0.0));
-        (Self { pieces, things, switches: state.switches.iter().filter(|s| ids.contains(s.0)).map(|(a, b)| (*a, *b)).collect() }, middle)
+        (Self { pieces, things, switches: state.switches.iter().filter(|s| ids.contains(&s.0.0)).map(|(a, b)| (*a, *b)).collect(), auto: state.auto.iter().filter(|e| ids.contains(&e.0)).copied().collect() }, middle)
     }
 }
 

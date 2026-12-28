@@ -6,6 +6,7 @@
 //!     train             the mouse to the first vehicle
 //!     press / release   the left button
 //!     click
+//!     menu [down|up]    the right button
 //!     key NAME          such as KeyF, Digit1, Enter
 //!     cmd NAME          a key together with Cmd
 //!     down NAME / up NAME
@@ -24,6 +25,7 @@
 //!     expect things N | parts N | looks N    buildings and trees, parts of the open
 //!                       building, and buildings that do not look the same
 //!     expect pieces N | open N | mouths N | cars N | chosen N | way N | same | changed | riding | sky | moving
+//!     expect auto N | inside N    points that switch by themselves, and trains in factories
 //!     expect trains N | rounds N | lost N    trains on the track, how often a roller
 //!                       coaster came back at least, and those that got stuck
 //!     expect step N     where the first steps are
@@ -66,7 +68,7 @@ enum Order {
     Train,
     /// The mouse to a car.
     Car,
-    Button(bool),
+    Button(MouseButton, bool),
     /// A button or a stick of a controller.
     Pad(GamepadInput, f32),
     Key(KeyCode, bool),
@@ -95,9 +97,9 @@ pub struct Script {
     frames: Option<Vec<f32>>,
 }
 
-const KEYS: [KeyCode; 40] = {
+const KEYS: [KeyCode; 42] = {
     use KeyCode::*;
-    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyL, KeyM, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Tab]
+    [AltLeft, KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyJ, KeyL, KeyM, KeyN, KeyQ, KeyR, KeyS, KeyT, KeyV, KeyW, KeyX, KeyZ, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, BracketLeft, BracketRight, ShiftLeft, SuperLeft, Enter, Escape, Space, Delete, Backspace, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Tab]
 };
 
 impl Script {
@@ -115,9 +117,12 @@ impl Script {
                 ["at", x, y] => vec![Order::At(n(x)?, n(y)?)],
                 ["train"] => vec![Order::Train],
                 ["car"] => vec![Order::Car],
-                ["press"] => vec![Order::Button(true)],
-                ["release"] => vec![Order::Button(false)],
-                ["click"] => vec![Order::Button(true), Order::Button(false)],
+                ["menu", "down"] => vec![Order::Button(MouseButton::Right, true)],
+                ["menu", "up"] => vec![Order::Button(MouseButton::Right, false)],
+                ["press"] => vec![Order::Button(MouseButton::Left, true)],
+                ["release"] => vec![Order::Button(MouseButton::Left, false)],
+                ["click"] => vec![Order::Button(MouseButton::Left, true), Order::Button(MouseButton::Left, false)],
+                ["menu"] => vec![Order::Button(MouseButton::Right, true), Order::Button(MouseButton::Right, false)],
                 ["pad", b] => {
                     let b = pad(b).ok_or_else(bad)?;
                     vec![Order::Pad(b, 1.0), Order::Pad(b, 0.0)]
@@ -152,7 +157,7 @@ impl Script {
                 ["expect", "said", ..] => vec![Order::Said(line[12..].into())],
                 ["expect", "land", x, z, h] => vec![Order::Land(n(x)?, n(z)?, n(h)?)],
                 ["expect", what @ ("riding" | "driving" | "sky" | "still" | "sliding" | "moving" | "same" | "changed")] => vec![Order::Expect(what.into(), 0)],
-                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "things" | "parts" | "looks" | "step" | "trains" | "rounds" | "lost"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
+                ["expect", what @ ("pieces" | "mouths" | "open" | "cars" | "autos" | "going" | "closed" | "chosen" | "way" | "auto" | "inside" | "things" | "parts" | "looks" | "step" | "trains" | "rounds" | "lost"), k] => vec![Order::Expect(what.into(), k.parse().map_err(|_| bad())?)],
                 _ => return Err(bad()),
             };
             orders.extend(new.into_iter().map(|o| (i, o)));
@@ -260,6 +265,8 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
             Err(e) => fail(e),
         },
         Order::Clock(None) => {
+            // Also behind other windows.
+            commands.insert_resource(bevy::winit::WinitSettings::continuous());
             look.present_mode = bevy::window::PresentMode::AutoNoVsync;
             script.frames = Some(vec![]);
         }
@@ -285,7 +292,7 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
         }
         Order::Hour(h) => town.city.hour = h,
         Order::Mark => script.mark = seen(&town),
-        Order::Button(down) => hands.mouse.press(window, down),
+        Order::Button(b, down) => hands.mouse.press(window, b, down),
         Order::Pad(input, value) => {
             let Some(pad) = script.pad else {
                 // It is plugged in first, and the button comes after that.
@@ -343,6 +350,8 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
                 "driving" => !matches!(*view, View::Auto { .. }) as usize,
                 "chosen" => hands.lay.chosen.len(),
                 "way" => town.city.switches().values().next().copied().unwrap_or(0),
+                "auto" => town.city.auto().len(),
+                "inside" => town.city.berths.values().filter(|b| b.inside).count(),
                 "changed" => (seen(&town) == script.mark) as usize,
                 "same" => (seen(&town) != script.mark) as usize,
                 "still" => (script.slide > 0.01) as usize,
@@ -359,11 +368,13 @@ fn play(mut commands: Commands, mut script: ResMut<Script>, time: Res<Time<Real>
 }
 
 /// The city as text, without the number that the next piece will have: that is
-/// not given back by undo.
+/// not given back by undo. Trains are not either.
 fn seen(town: &Town) -> String {
-    let all = town.city.save();
-    let Some((a, b)) = all.split_once("\"next\":") else { return all };
-    format!("{a}{}", b.trim_start_matches(|c: char| c.is_ascii_digit()))
+    let Ok(mut all) = serde_json::from_str::<serde_json::Value>(&town.city.save()) else { return String::new() };
+    all["track"]["next"].take();
+    all["berths"].take();
+    all["trains"].take();
+    all.to_string()
 }
 
 /// The buttons of a controller, by the names that players know.

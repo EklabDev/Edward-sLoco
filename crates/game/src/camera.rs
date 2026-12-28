@@ -97,6 +97,10 @@ fn ask(mut asked: MessageReader<Ask>, mut view: ResMut<View>, mut sky: ResMut<Sk
                 sky.aim.focus = world::to_world(t.place((a + b).with_z(0.0) / 2.0));
                 sky.aim.far = (a.distance(b) as f32 * 2.6).clamp(22.0, 140.0);
             },
+            Ask::Model(i) => {
+                let [x, z, far] = world::models::VIEWS[*i];
+                (*view, sky.aim) = (View::Sky, Aim { focus: Vec3::new(x, 0.0, z), far, ..Sky::default().aim });
+            }
             Ask::Leave if *view != View::Sky => {
                 let car = if let View::Auto { id, .. } = *view { cars.pose(id).map(|c| world::to_world(c.1.at)) } else { train::middle(&yard) };
                 *view = View::Sky;
@@ -144,7 +148,7 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
     let turn = settings.turn * Vec2::new(1.0, if settings.flip { -1.0 } else { 1.0 });
     aim.yaw -= pad.turn.x * turn.x * 2.2 * dt;
     aim.pitch += pad.turn.y * turn.y * 1.4 * dt;
-    if pointer.at.is_some() {
+    if pointer.grip {
         if mouse.pressed(MouseButton::Right) {
             aim.yaw -= pointer.by.x * turn.x * 0.006;
             aim.pitch += pointer.by.y * turn.y * 0.005;
@@ -193,7 +197,7 @@ fn sky(view: Res<View>, mut sky: ResMut<Sky>, town: Res<Town>, pointer: Res<Poin
 pub fn sit(mut view: ResMut<View>, yard: Res<Yard>, cars: Res<Streets>, pointer: Res<Pointer>, pad: Res<Pad>, settings: Res<Settings>, time: Res<Time<Real>>, mouse: Res<ButtonInput<MouseButton>>, mut camera: Single<&mut Transform, With<Camera3d>>) {
     let (View::Seat { mut yaw, mut pitch, .. } | View::Auto { mut yaw, mut pitch, .. }) = *view else { return };
     let mut by = -pad.turn * Vec2::new(2.4, 1.6) * time.delta_secs().min(0.05);
-    if pointer.at.is_some() && !pad.on && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
+    if pointer.grip && !pad.on && (mouse.pressed(MouseButton::Left) || mouse.pressed(MouseButton::Right)) {
         by += pointer.by * Vec2::new(0.005, 0.004);
     }
     by *= settings.turn * Vec2::new(1.0, if settings.flip { -1.0 } else { 1.0 });

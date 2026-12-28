@@ -1,0 +1,112 @@
+# Two tracks that do not fit are bridged from the menu of the right button.
+wait 1
+key Digit1
+over -70 0
+wait 0.2
+click
+key KeyN
+over -5 7
+wait 0.2
+click
+key Escape
+expect pieces 2
+expect open 4
+over -60 0
+click
+expect chosen 1
+menu
+wait 0.3
+shot target/play/bridge-1-one.png
+# A click beside the menu closes it, and nothing else.
+over 0 -40
+click
+expect chosen 1
+down ShiftLeft
+over 5 7
+click
+up ShiftLeft
+expect chosen 2
+menu
+wait 0.3
+shot target/play/bridge-2-menu.png
+mark
+on Menu Bridge the gap
+click
+expect said joined
+expect open 2
+wait 0.3
+shot target/play/bridge-3-bridged.png
+cmd KeyZ
+expect same
+expect open 4
+# Turning the view opens no menu, and leaves what is chosen.
+key Escape
+over -30 40
+menu down
+over -10 40
+over -30 40
+menu up
+wait 0.2
+over -60 0
+click
+expect chosen 1
+# Several, without a key: one more with every click.
+on Choose several
+click
+over 5 7
+click
+expect chosen 2
+over -60 0
+click
+expect chosen 1
+click
+expect chosen 2
+# Dragged together, with one that is chosen.
+mark
+press
+over -50 15
+over -40 35
+wait 0.3
+shot target/play/bridge-4-drag.png
+release
+expect changed
+expect pieces 2
+expect chosen 2
+cmd KeyZ
+expect same
+# The same out of the menu, without holding a button, and turned on the way.
+over -60 0
+menu
+on Menu Move together
+click
+over -40 -30
+key KeyR
+key KeyR
+wait 0.3
+shot target/play/bridge-5-carried.png
+expect same
+click
+expect changed
+expect pieces 2
+expect chosen 2
+cmd KeyZ
+expect same
+# Esc leaves it where it was.
+key KeyG
+over 20 -30
+key Escape
+click
+expect same
+# A frame around both, without a key. J is the key for the bridge.
+on Select
+click
+on Choose several
+click
+over -90 -30
+press
+over 0 0
+over 50 45
+release
+expect chosen 2
+key KeyJ
+expect open 2

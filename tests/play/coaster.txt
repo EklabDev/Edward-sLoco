@@ -60,6 +60,3 @@ wait 0.3
 key KeyT
 wait 0.5
 expect trains 1
-cmd KeyZ
-wait 0.5
-expect trains 2

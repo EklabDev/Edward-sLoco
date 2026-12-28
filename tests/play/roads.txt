@@ -53,6 +53,7 @@ wait 6
 expect cars 3
 expect moving
 expect going 5
+key Escape
 shot target/play/roads-2-cars.png
 over -20 10
 scroll 8

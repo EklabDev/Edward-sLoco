@@ -1,19 +1,21 @@
 //! The world that the player builds: the map, its scale, and the city on it.
 //! Knows nothing about windows or graphics.
 
+mod bridge;
 pub mod build;
 pub mod city;
 mod clip;
 mod deck;
 pub mod ground;
 pub mod land;
+pub mod models;
 mod nets;
 pub mod save;
 pub mod splice;
 mod stroke;
 
 pub use build::{Design, Prop, Thing, What};
-pub use city::{limit, City, MOST_CARS, Command, Laid, On, Put, Stock, Survey, Turned};
+pub use city::{limit, Berth, City, MOST_CARS, Command, Laid, On, Put, Stock, Survey, Switches, Turned};
 pub use clip::{Blueprint, Clip};
 pub use ground::{Ground, Wish};
 pub use land::{Dab, Land, Paint, Way};

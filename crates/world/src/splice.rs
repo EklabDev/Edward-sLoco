@@ -105,13 +105,13 @@ impl City {
     }
 
     /// The end that is joined to this one.
-    fn partner(&self, e: End) -> Option<End> {
+    pub(crate) fn partner(&self, e: End) -> Option<End> {
         self.solved().joints.iter().find_map(|(a, b)| if *a == e { Some(*b) } else if *b == e { Some(*a) } else { None })
     }
 
     /// Where a piece that ends here comes from, if one that bends can take its
     /// place.
-    fn before(&self, e: End) -> Option<End> {
+    pub(crate) fn before(&self, e: End) -> Option<End> {
         let s = self.solved().piece(e.0)?;
         let simple = matches!(s.kind, Kind::Straight { .. } | Kind::Curve { .. } | Kind::Link { .. } | Kind::Path { closed: false, .. });
         if simple && s.lanes == 1 && s.centers.len() == 2 { self.partner(End(e.0, 1 - e.1)) } else { None }
@@ -294,7 +294,7 @@ fn facing(a: &Port, b: &Port) -> f64 {
 
 /// How tight the curve of a link between two ends is at its tightest: the same
 /// curve that the track makes of it.
-fn widest(a: &Port, b: &Port) -> f64 {
+pub(crate) fn widest(a: &Port, b: &Port) -> f64 {
     let gap = b.pos - a.pos;
     if gap.length() < 1.0 {
         return 0.0;

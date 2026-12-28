@@ -18,8 +18,6 @@ const PUSH: f64 = 11.0 * METRE;
 /// How fast a train leaves the station, and creeps into it.
 const LEAVE: f64 = 3.5 * METRE;
 const CREEP: f64 = 1.5 * METRE;
-/// How long it waits there for people, in seconds.
-const BOARD: f64 = 6.0;
 /// After so many seconds without moving, it is stuck. The same after so many
 /// changes of direction without anything that pushes it.
 const STUCK: f64 = 2.0;
@@ -58,6 +56,17 @@ pub struct Coast {
     pub fastest: f64,
 }
 
+impl Coast {
+    /// Out of the station now, if it stands there.
+    pub(super) fn leave(&mut self) {
+        self.boards = self.boards.map(|_| 0.0);
+    }
+    /// How many seconds it still stands there.
+    pub fn left(&self) -> Option<f64> {
+        self.boards.filter(|b| *b < 1e6)
+    }
+}
+
 /// What acts on a train now.
 struct Force<'a> {
     drive: Drive,
@@ -71,7 +80,7 @@ impl Train {
     pub fn coaster(rails: &Rails, piece: u32, cars: Vec<Car>) -> Result<Self, String> {
         let mut t = Self::new(rails, piece, cars)?;
         let station = rails.pieces.get(&piece).filter(|p| matches!(p.kind, Kind::Station { .. }));
-        t.coast = Some(Coast { home: piece, boards: station.is_some().then_some(BOARD), leaves: false, still: 0.0, swings: 0, pushed: false, ended: false, lost: None, rounds: 0, fastest: 0.0 });
+        t.coast = Some(Coast { home: piece, boards: station.map(|p| p.fields.wait), leaves: false, still: 0.0, swings: 0, pushed: false, ended: false, lost: None, rounds: 0, fastest: 0.0 });
         if station.is_some() && let Some(at) = t.stop(rails) {
             let back = t.front - at;
             // Not over the end of the track behind it.
@@ -142,7 +151,7 @@ impl Train {
                 if let Some(k) = &mut n.coast {
                     (k.lost, k.home) = (lost, c.home);
                     // Without anything that pushes it, it would do this forever.
-                    k.boards = k.boards.or(Some(if lost == Some(Lost::Still) { 1e9 } else { BOARD }));
+                    k.boards = k.boards.or(Some(if lost == Some(Lost::Still) { 1e9 } else { rails.wait(c.home) }));
                 }
                 *self = n;
             }
@@ -211,7 +220,7 @@ impl Train {
                 if left.abs() < 0.6 || left < 0.0 {
                     (self.speed, self.backwards) = (0.0, false);
                     c.rounds += c.pushed as u32;
-                    (c.boards, c.still, c.swings) = (Some(BOARD), 0.0, 0);
+                    (c.boards, c.still, c.swings) = (f.station.map(|p| p.fields.wait), 0.0, 0);
                     return;
                 }
                 let most = (2.0 * BRAKE * left).sqrt().min(LEAVE.max((2.0 * BRAKE * left).sqrt()));

@@ -1,0 +1,56 @@
+# Every point of a junction has its own bar: yellow by hand, green by itself.
+wait 1
+on Triangle
+wait 0.5
+on Triangle
+click
+over 0 0
+wait 0.3
+click
+key Escape
+key Escape
+wait 0.3
+over 0 0
+scroll 5
+wait 1.5
+shot target/play/points-1-triangle.png
+expect way 0
+on Bar 1 0
+wait 0.2
+shot target/play/points-2-over.png
+click
+expect way 1
+expect said set: right
+wait 0.3
+on Bar 1 1
+click
+wait 0.3
+shot target/play/points-3-two.png
+# The right button: automatic, and back.
+on Bar 1 2
+menu
+wait 0.3
+shot target/play/points-4-menu.png
+on Automatic
+click
+expect auto 1
+wait 0.3
+shot target/play/points-5-green.png
+on Bar 1 2
+menu
+wait 0.3
+on Manual
+click
+expect auto 0
+# Zoom works with the mouse on a bar, and clicks still arrive after it.
+on Bar 1 0
+scroll -3
+wait 1
+on Bar 1 0
+click
+expect said set: left
+# In the editor, there is a row for each of them.
+cmd KeyA
+expect chosen 1
+wait 0.3
+shot target/play/points-6-editor.png

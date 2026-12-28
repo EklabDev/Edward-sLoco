@@ -4,6 +4,7 @@
 #![cfg_attr(feature = "packed", windows_subsystem = "windows")]
 
 mod awards;
+mod bars;
 mod camera;
 mod display;
 mod files;
@@ -12,6 +13,7 @@ mod house;
 mod kit;
 mod lay;
 mod map;
+mod music;
 mod pad;
 mod play;
 mod rails;
@@ -28,7 +30,7 @@ mod ui;
 use bevy::input::mouse::AccumulatedMouseScroll;
 use bevy::prelude::*;
 use bevy::window::{CursorLeft, CursorMoved, ExitCondition, WindowCloseRequested, WindowResolution};
-use bevy_egui::EguiPlugin;
+use bevy_egui::{EguiContexts, EguiPlugin, egui};
 use bevy_egui::input::EguiWantsInput;
 
 /// Everything that a button or a key can ask for.
@@ -56,6 +58,12 @@ pub enum Ask {
     /// Turn what is chosen, or what is about to be laid.
     Turn(f64),
     Close,
+    /// Fills the room between the pieces that are chosen.
+    Bridge,
+    /// Takes what is chosen into the hand, to put it down somewhere else.
+    Carry,
+    /// Whether every click chooses one more.
+    Several(bool),
     Example,
     /// Pieces as they should be. Those of the same stroke are undone together.
     Edit(Vec<(u32, track::Kind, track::Own)>, u64),
@@ -65,25 +73,41 @@ pub enum Ask {
     Size(f32),
     /// How high all water stands. Those of the same stroke are undone together.
     Water(f32, u64),
-    /// Sets a junction to its next way.
-    Switch(Option<u32>),
+    /// Sets the next point of a train, or the only one of what is chosen, to its
+    /// next way.
+    Switch,
     All,
     Connected,
     Copy,
     Cut,
     Paste,
     Duplicate,
-    /// Sets a junction to this one of its ways.
-    Throw(u32, usize),
+    /// Sets a point of a junction to this one of its ways.
+    Throw(track::End, usize),
+    /// Whether a point goes to its next way after every train.
+    Auto(track::End, bool),
     Undo,
     Redo,
-    /// So many vehicles for the train of now, or none.
+    /// So many vehicles for the train of now, or none. For roller coasters.
     Train(usize),
     /// A train for the track that the player works on.
     NewTrain,
     NextTrain,
-    /// The train of the drawing board, out of this factory.
-    Make(u32),
+    /// The train of the drawing board, built in this factory. Whether it goes out
+    /// at once.
+    Make(u32, bool),
+    /// The drawing board becomes this train, which is in a factory.
+    Change(u32),
+    /// Takes a train that is in a factory apart.
+    Scrap(u32),
+    /// A train that nothing else gets off a track without a factory.
+    Lift(u32),
+    /// Sends a train to a factory or a storage. None ends that.
+    Send(u32, Option<track::Shed>),
+    /// Out of the station, the storage or the factory where it is, now.
+    Depart(u32),
+    /// The train to drive.
+    Pick(u32),
     /// Takes a factory into the hand.
     Factory,
     /// The time of day, from 0 to 24, and whether it goes on by itself.
@@ -118,6 +142,8 @@ pub enum Ask {
     Share(files::Shelf, String),
     /// An empty city, so many metres wide.
     New(f32),
+    /// One of the cities that come with the game.
+    Model(usize),
     /// What is chosen, as a blueprint.
     Keep(String),
 }
@@ -161,11 +187,26 @@ pub struct Pointer {
     pub at: Option<Vec2>,
     pub by: Vec2,
     pub scroll: f32,
+    /// A button went down over the world and is still held, wherever the mouse
+    /// is by now.
+    pub grip: bool,
     /// Whether keys are for the game.
     pub keys: bool,
 }
 
-fn point(mut p: ResMut<Pointer>, lay: Res<lay::Lay>, mut moved: MessageReader<CursorMoved>, mut left: MessageReader<CursorLeft>, scroll: Res<AccumulatedMouseScroll>, panel: Res<EguiWantsInput>) {
+/// Who the button that is held belongs to.
+#[derive(Default, Clone, Copy, PartialEq)]
+enum Holder {
+    #[default]
+    None,
+    World,
+    Panel,
+}
+
+/// Looks for itself what is under the mouse, just now: what the panels say about
+/// it is one picture old, and a quick click would go to the wrong one.
+#[allow(clippy::too_many_arguments)]
+fn point(mut p: ResMut<Pointer>, lay: Res<lay::Lay>, mut moved: MessageReader<CursorMoved>, mut left: MessageReader<CursorLeft>, scroll: Res<AccumulatedMouseScroll>, buttons: Res<ButtonInput<MouseButton>>, mut contexts: EguiContexts, panel: Res<EguiWantsInput>, mut holder: Local<Holder>) {
     let before = p.last;
     if left.read().count() > 0 {
         p.last = None;
@@ -174,16 +215,34 @@ fn point(mut p: ResMut<Pointer>, lay: Res<lay::Lay>, mut moved: MessageReader<Cu
         p.last = Some(m.position);
     }
     p.by = p.last.zip(before).map_or(Vec2::ZERO, |(a, b)| a - b);
+    let ctx = contexts.ctx_mut().ok();
+    let over = p.last.zip(ctx.as_deref()).is_some_and(|(at, c)| {
+        let k = c.zoom_factor();
+        c.layer_id_at(egui::pos2(at.x / k, at.y / k)).is_some_and(|l| l.order != egui::Order::Background)
+    });
+    // A button belongs to where it went down, until all are let go.
+    let (pressed, released) = (buttons.get_just_pressed().next().is_some(), buttons.get_just_released().next().is_some());
+    let held = buttons.get_pressed().next().is_some();
+    if *holder == Holder::None && (pressed || held) {
+        *holder = if over { Holder::Panel } else { Holder::World };
+        // Nobody writes in a panel anymore.
+        if *holder == Holder::World && let Some(c) = ctx {
+            c.memory_mut(|m| if let Some(id) = m.focused() { m.surrender_focus(id) });
+        }
+    }
+    p.grip = *holder == Holder::World;
     // What comes out of the toolbox still belongs to it until it is let go.
-    let over = if lay.carried { panel.is_pointer_over_area() } else { panel.wants_any_pointer_input() };
-    p.at = p.last.filter(|_| !over);
-    p.keys = !panel.wants_any_keyboard_input();
+    p.at = p.last.filter(|_| !over && (*holder != Holder::Panel || lay.carried));
+    p.keys = !panel.wants_any_keyboard_input() || p.grip;
     // Trackpads count in pixels, and mice in notches.
     let notch = match scroll.unit {
         bevy::input::mouse::MouseScrollUnit::Line => 1.0,
         bevy::input::mouse::MouseScrollUnit::Pixel => 1.0 / 60.0,
     };
     p.scroll = if over { 0.0 } else { scroll.delta.y * notch };
+    if !held && (released || pressed || *holder != Holder::None) {
+        *holder = Holder::None;
+    }
 }
 
 fn close(mut asked: MessageReader<WindowCloseRequested>, mut exit: MessageWriter<AppExit>) {
@@ -242,10 +301,12 @@ fn main() -> AppExit {
 
     // Scripts click at places that a narrow second screen has no room for.
     let position = if script.is_some() { WindowPosition::Centered(MonitorSelection::Primary) } else { WindowPosition::Automatic };
-    let window = Window { title: "TrackGame".into(), resolution: WindowResolution::new(1280, 800), position, ..default() };
+    // A script has its own mouse, and leaves that of the person alone.
+    let own = script.is_none();
+    let window = Window { focused: own, title: "TrackGame".into(), resolution: WindowResolution::new(1280, 800), position, ..default() };
     let mut app = App::new();
     app.insert_resource(Door)
-        .add_plugins(DefaultPlugins.set(WindowPlugin { primary_window: Some(window), exit_condition: ExitCondition::DontExit, close_when_requested: false, ..default() }))
+        .add_plugins(DefaultPlugins.set(WindowPlugin { primary_window: Some(window), primary_cursor_options: Some(bevy::window::CursorOptions { hit_test: own, ..default() }), exit_condition: ExitCondition::DontExit, close_when_requested: false }))
         .add_plugins(EguiPlugin::default())
         .init_resource::<Town>()
         .init_resource::<Pointer>()
@@ -256,7 +317,7 @@ fn main() -> AppExit {
         .add_systems(Last, (close, leave).chain())
         .init_resource::<files::Folder>()
         .init_resource::<kit::Kit>()
-        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, house::plugin, site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (steps::plugin, fingers::plugin, display::plugin, pad::plugin, shop::plugin, awards::plugin, ui::plugin)));
+        .add_plugins((files::plugin, map::plugin, rails::plugin, train::plugin, streets::plugin, (house::plugin, bars::plugin), site::plugin, sky::plugin, sound::plugin, camera::plugin, lay::plugin, (music::plugin, steps::plugin, fingers::plugin, display::plugin, pad::plugin, shop::plugin, awards::plugin, ui::plugin)));
     if DEMO {
         world::limit(DEMO_ROOM[0], DEMO_ROOM[1]);
         app.world_mut().resource_mut::<Town>().city = world::City::new(world::Map::new(DEMO_MAP).unwrap());

@@ -1,0 +1,85 @@
+# Trains go home by themselves, wait inside, and come out again when they are sent.
+wait 1
+on Cities
+click
+on Two loops
+click
+wait 1
+expect trains 1
+expect inside 1
+# The hall of the factory opens its window.
+over 29.6 -39
+wait 0.2
+click
+wait 0.3
+shot target/play/trains-1-factory.png
+on Call back 1
+click
+wait 30
+expect inside 2
+expect trains 0
+shot target/play/trains-2-inside.png
+on Change 1
+click
+on Add a vehicle
+click
+on Keep the changes
+click
+wait 0.3
+on Send out 1
+click
+wait 0.5
+expect said leaves the factory
+expect trains 1
+expect cars 4
+on Send out 2
+click
+expect said waits in the factory
+wait 6
+on Send out 2
+click
+wait 0.5
+expect trains 2
+expect inside 0
+wait 1
+shot target/play/trains-3-out.png
+key Escape
+# Out of a storage only when it is told to, and back again.
+on Cities
+click
+on Round the yard
+click
+wait 0.3
+on Yes
+click
+wait 1
+on Next train
+click
+wait 0.3
+on Send it out
+click
+wait 6
+expect moving
+shot target/play/trains-4-yard.png
+on To the storage
+click
+wait 30
+expect said in the storage
+shot target/play/trains-5-back.png
+# In a station, the time until it goes on, and a button to go at once.
+on Cities
+click
+on Bridge and tunnel
+click
+wait 5
+on Leave now
+click
+wait 1.5
+expect moving
+# Riding home ends in the factory.
+on To the factory
+click
+key KeyF
+wait 0.5
+expect riding
+shot target/play/trains-6-ride.png

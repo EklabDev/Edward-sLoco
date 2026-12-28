@@ -88,7 +88,6 @@ cmd KeyZ
 cmd KeyZ
 cmd KeyZ
 cmd KeyZ
-cmd KeyZ
 expect pieces 0
 expect mouths 0
 expect same

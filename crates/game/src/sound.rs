@@ -30,12 +30,11 @@ pub enum Loop {
     Chain,
     Wind,
     Cars,
-    Birds,
     Crickets,
     Bell,
 }
 
-const LOOPS: [Loop; 8] = [Loop::Rails, Loop::Roar, Loop::Chain, Loop::Wind, Loop::Cars, Loop::Birds, Loop::Crickets, Loop::Bell];
+const LOOPS: [Loop; 7] = [Loop::Rails, Loop::Roar, Loop::Chain, Loop::Wind, Loop::Cars, Loop::Crickets, Loop::Bell];
 
 /// Sounds that are heard once.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -63,10 +62,10 @@ struct Levels(HashMap<Loop, (f32, f32)>);
 // ---- Making them ----
 
 /// Noise that is always the same.
-struct Noise(u32);
+pub struct Noise(pub u32);
 
 impl Noise {
-    fn next(&mut self) -> f32 {
+    pub fn next(&mut self) -> f32 {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 17;
         self.0 ^= self.0 << 5;
@@ -97,7 +96,7 @@ fn band(seconds: f32, low: f32, high: f32, seed: u32) -> Vec<f32> {
 }
 
 /// Makes the loudest place so loud.
-fn even(mut all: Vec<f32>, to: f32) -> Vec<f32> {
+pub fn even(mut all: Vec<f32>, to: f32) -> Vec<f32> {
     let most = all.iter().fold(1e-6f32, |a, b| a.max(b.abs()));
     all.iter_mut().for_each(|s| *s *= to / most);
     all
@@ -149,22 +148,6 @@ fn turning(what: Loop) -> Vec<f32> {
             even(all.into_iter().enumerate().map(|(i, s)| s * (0.75 + 0.25 * (i as f32 / n * TAU * 3.0).sin())).collect(), 0.7)
         }
         Loop::Cars => even(band(3.0, 50.0, 260.0, 31), 0.7),
-        Loop::Birds => {
-            let mut all = silence(9.0);
-            let mut noise = Noise(99);
-            for at in [0.3, 1.9, 2.4, 4.6, 5.1, 7.2, 8.1] {
-                let (pitch, n) = (2700.0 + noise.next() * 700.0, 2 + ((noise.next() + 1.0) * 2.0) as usize);
-                let loud = 0.5 + 0.4 * noise.next();
-                for i in 0..n {
-                    // Each one slides up and down.
-                    add(&mut all, at + i as f32 * 0.13, 0.1, |t| {
-                        let k = t / 0.1;
-                        loud * (TAU * (pitch * t + 420.0 * (k * 3.1).sin() * 0.1 / 3.1)).sin() * (k * PI).sin().max(0.0)
-                    });
-                }
-            }
-            even(all, 0.5)
-        }
         Loop::Crickets => {
             let mut all = silence(4.0);
             for (from, pitch, loud) in [(0.0, 4300.0, 1.0), (0.37, 4650.0, 0.6)] {
@@ -227,20 +210,21 @@ fn short(what: Once) -> Vec<f32> {
     }
 }
 
-/// As a sound file, the simplest kind there is.
-fn file(all: &[f32]) -> AudioSource {
+/// As a sound file, the simplest kind there is, with so many samples in a second
+/// and one or two sides.
+pub fn file(all: &[f32], rate: usize, sides: u16) -> AudioSource {
     let bytes = all.len() as u32 * 2;
     let mut out = Vec::with_capacity(44 + bytes as usize);
     out.extend(b"RIFF");
     out.extend((36 + bytes).to_le_bytes());
     out.extend(b"WAVEfmt ");
     out.extend(16u32.to_le_bytes());
-    // Whole numbers, one channel, 16 bits each.
+    // Whole numbers, 16 bits each.
     out.extend(1u16.to_le_bytes());
-    out.extend(1u16.to_le_bytes());
-    out.extend((RATE as u32).to_le_bytes());
-    out.extend((RATE as u32 * 2).to_le_bytes());
-    out.extend(2u16.to_le_bytes());
+    out.extend(sides.to_le_bytes());
+    out.extend((rate as u32).to_le_bytes());
+    out.extend((rate as u32 * sides as u32 * 2).to_le_bytes());
+    out.extend((sides * 2).to_le_bytes());
     out.extend(16u16.to_le_bytes());
     out.extend(b"data");
     out.extend(bytes.to_le_bytes());
@@ -252,9 +236,9 @@ fn file(all: &[f32]) -> AudioSource {
 
 fn setup(mut commands: Commands, mut sources: ResMut<Assets<AudioSource>>) {
     for l in LOOPS {
-        commands.spawn((l, AudioPlayer(sources.add(file(&turning(l)))), PlaybackSettings { volume: Volume::Linear(0.0), paused: true, ..PlaybackSettings::LOOP }));
+        commands.spawn((l, AudioPlayer(sources.add(file(&turning(l), RATE, 1))), PlaybackSettings { volume: Volume::Linear(0.0), paused: true, ..PlaybackSettings::LOOP }));
     }
-    commands.insert_resource(Sounds(ONCES.into_iter().map(|o| (o, sources.add(file(&short(o))))).collect()));
+    commands.insert_resource(Sounds(ONCES.into_iter().map(|o| (o, sources.add(file(&short(o), RATE, 1)))).collect()));
 }
 
 /// How loud something is from so far away, if it is heard well up to `near` metres.
@@ -297,10 +281,9 @@ fn listen(mut levels: ResMut<Levels>, town: Res<Town>, yard: Res<Yard>, streets:
     loud(Loop::Cars, (cars * 0.5).min(0.6), 1.0);
     let bell = streets.bells().map(|p| from(world::to_world(p).distance(eye), 25.0)).fold(0.0, f32::max);
     loud(Loop::Bell, bell * 0.6, 1.0);
-    // Birds and crickets are down in the grass.
+    // Crickets are down in the grass.
     let land = town.city.ground().height(eye.x, eye.z);
     let low = from((eye.y - land).max(0.0), 70.0);
-    loud(Loop::Birds, 0.3 * low * (1.0 - clock.night * 1.6).max(0.0), 1.0);
     loud(Loop::Crickets, 0.25 * low * (clock.night * 1.6 - 0.6).max(0.0), 1.0);
     levels.0 = new;
 }
@@ -375,7 +358,7 @@ mod tests {
             let most = all.iter().fold(0.0f32, |a, b| a.max(b.abs()));
             assert!((0.2..=0.95).contains(&most) && all[0].abs() < 0.02 && all[all.len() - 1].abs() < 0.03, "{o:?} {most} {}", all[all.len() - 1]);
         }
-        let f = file(&[0.0, 0.5, -1.0]);
+        let f = file(&[0.0, 0.5, -1.0], RATE, 1);
         assert_eq!((f.bytes.len(), &f.bytes[..4], &f.bytes[8..12]), (50, &b"RIFF"[..], &b"WAVE"[..]));
     }
 }

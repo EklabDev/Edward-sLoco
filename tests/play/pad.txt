@@ -25,14 +25,12 @@ wait 0.5
 pad RT up
 pad Left
 wait 0.3
-expect pieces 18
-expect trains 0
-pad Left
-wait 0.3
+# Trains are not taken back, only what was built. This one waits for its track.
 expect pieces 0
 pad Right
-wait 0.3
+wait 0.5
 expect pieces 18
+expect trains 1
 # To the edge, and on.
 stick left 0 -1 1.5
 wait 0.3

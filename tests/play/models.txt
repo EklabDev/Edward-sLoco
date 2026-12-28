@@ -1,0 +1,33 @@
+# The cities that come with the game: like train sets, with trains on them.
+wait 1
+on Cities
+click
+on Round the yard
+click
+wait 2
+expect said Round the yard
+expect open 0
+expect trains 4
+shot target/play/models-1-yard.png
+wait 3
+expect moving
+on Cities
+click
+on Two loops
+click
+wait 2
+expect mouths 2
+expect trains 1
+expect inside 1
+shot target/play/models-2-loops.png
+on Cities
+click
+on Bridge and tunnel
+click
+wait 2
+expect auto 1
+expect inside 2
+expect trains 1
+wait 2
+expect moving
+shot target/play/models-3-bridge.png

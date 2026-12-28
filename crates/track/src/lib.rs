@@ -152,6 +152,8 @@ pub struct Fields {
     pub drive: Drive,
     pub pace: f64,
     pub shed: Shed,
+    /// How many seconds a train waits here for people.
+    pub wait: f64,
 }
 
 impl Default for Fields {
@@ -192,7 +194,7 @@ impl Fields {
             "box" => (System::BoxCoaster, [11, 8, 11]),
             _ => (System::Coaster, [6, 3, 6]),
         };
-        Self { radius: 160.0, colors, ..system.fields() }
+        Self { radius: 160.0, colors, wait: 6.0, ..system.fields() }
     }
     pub fn sort(&self) -> Sort {
         if self.is_road() { Sort::Road } else if self.is_coaster() { Sort::Coaster } else { Sort::Rails }
@@ -257,6 +259,7 @@ impl Fields {
         range("The distance between sleepers", self.ties, 0.0, 500.0)?;
         range("The width of a sleeper", self.tie_width, 0.8, 60.0)?;
         range("The speed", self.pace, 0.0, 60.0)?;
+        range("The wait", self.wait, 0.0, 600.0)?;
         if self.lanes > 1 && self.spacing < self.width * 0.6 && !matches!(self.section, Section::Grooved | Section::Road | Section::Flat | Section::Marble) {
             return Err("The lanes are too close together for this width.".into());
         }
@@ -336,6 +339,7 @@ impl System {
             drive: Drive::None,
             pace: 0.0,
             shed: Shed::None,
+            wait: 5.0,
         };
         let coaster = Fields {
             section: Section::Tube,
@@ -1004,6 +1008,20 @@ impl Solid {
     }
     pub fn lane(&self, port: usize) -> usize {
         if self.centers.is_empty() { 0 } else { port / self.centers.len() }
+    }
+    /// The ways that begin at a port, and whether each runs forward from there.
+    pub fn from(&self, port: usize) -> Vec<(usize, bool)> {
+        let end = self.end(port);
+        let one = |(i, r): (usize, &Route)| Some((i, r.ends?.iter().position(|e| *e == end)? == 0));
+        self.routes.iter().enumerate().filter(|r| r.1.length() > 0.0).filter_map(one).collect()
+    }
+    /// The ports where a train has a choice. Each is a point that is set by
+    /// itself. Cars on roads find their own way.
+    pub fn points(&self) -> Vec<usize> {
+        if self.fields.is_road() || self.routes.len() < 2 {
+            return vec![];
+        }
+        (0..self.ports.len()).filter(|p| self.from(*p).len() > 1).collect()
     }
     pub fn first(&self, port: usize) -> bool {
         self.begins.get(self.end(port)).copied().unwrap_or(false)

@@ -66,6 +66,37 @@ pub struct Stock {
     pub made: Vec<Wagon>,
 }
 
+/// Where a train is: on this piece, or inside of this factory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Berth {
+    pub piece: u32,
+    pub inside: bool,
+}
+
+/// How points are set: which of the ways from there is taken. Those that are
+/// not listed take their first one.
+pub type Switches = BTreeMap<End, usize>;
+
+/// In a file, a list: names of things there can only be words.
+pub(crate) mod pairs {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(all: &Switches, to: S) -> Result<S::Ok, S::Error> {
+        to.collect_seq(all)
+    }
+    pub fn deserialize<'a, D: serde::Deserializer<'a>>(from: D) -> Result<Switches, D::Error> {
+        Ok(Vec::<(End, usize)>::deserialize(from)?.into_iter().collect())
+    }
+}
+
+/// Only those that are points of this track.
+pub(crate) fn prune(all: &mut Switches, solved: &Solved) {
+    all.retain(|e, w| {
+        let n = solved.piece(e.0).filter(|p| p.points().contains(&e.1)).map_or(1, |p| p.from(e.1).len());
+        *w %= n;
+        *w > 0
+    });
+}
+
 /// What a vehicle of a train is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -127,11 +158,13 @@ pub enum Command {
     /// Puts down a copy.
     Place(Arc<Blueprint>, Put),
     Move(BTreeSet<u32>, Put),
-    /// Sets a junction to one of its ways. That is for the trains, like stop and
-    /// go: undo is for what was built, and leaves it alone.
-    Switch(u32, usize),
+    /// Sets a point of a junction to one of its ways. That is for the trains, like
+    /// stop and go: undo is for what was built, and leaves it alone.
+    Switch(End, usize),
+    /// Whether a point goes to its next way by itself after every train.
+    Auto(End, bool),
     /// Puts a train on the track, changes it, or takes it away. A number that
-    /// is not there yet is a new one.
+    /// is not there yet is a new one. No step to undo either.
     Train(u32, Option<Stock>),
     /// How many cars there should be on the roads.
     Cars(u32),
@@ -147,8 +180,12 @@ pub enum Command {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct State {
     pub track: Track,
-    pub switches: BTreeMap<u32, usize>,
-    /// By their numbers. At most one runs on each network.
+    #[serde(with = "pairs")]
+    pub switches: Switches,
+    /// Points that go to their next way after every train.
+    #[serde(default)]
+    pub auto: BTreeSet<End>,
+    /// By their numbers.
     #[serde(default)]
     pub trains: BTreeMap<u32, Stock>,
     #[serde(default = "some_cars")]
@@ -185,8 +222,9 @@ struct Step {
     pieces: Vec<Change<Piece>>,
     things: Vec<Change<Thing>>,
     /// Of junctions that came or went.
-    switches: BTreeMap<u32, [Option<usize>; 2]>,
-    trains: Option<[BTreeMap<u32, Stock>; 2]>,
+    switches: BTreeMap<End, [Option<usize>; 2]>,
+    /// Points that went or came with them, and switch by themselves.
+    auto: [Vec<End>; 2],
     cars: Option<[u32; 2]>,
     /// Chunks of land by their place, and the water.
     land: BTreeMap<usize, [Option<Arc<Chunk>>; 2]>,
@@ -239,6 +277,12 @@ pub struct City {
     revision: u64,
     /// The time of day, from 0 to 24. No change of the city, and never undone.
     pub hour: f32,
+    /// Where trains are. No change of the city either: they move all the time.
+    pub berths: BTreeMap<u32, Berth>,
+    /// Goes up whenever a point is set.
+    thrown: u64,
+    /// Goes up when another city takes its place.
+    turn: u64,
     /// Goes up with every change that is not only of the land.
     laid: u64,
     /// Goes up when buildings and trees change.
@@ -252,14 +296,24 @@ impl City {
         let mut track = Track::new(System::Model);
         // Colours of the game: bed, steel and wood.
         track.fields.colors = [0, 1, 2];
-        Self::from_state(map, State { track, switches: BTreeMap::new(), trains: BTreeMap::new(), cars: some_cars(), things: Arc::default(), land: Some(Land::new(&map)) })
+        Self::from_state(map, State { track, switches: BTreeMap::new(), auto: BTreeSet::new(), trains: BTreeMap::new(), cars: some_cars(), things: Arc::default(), land: Some(Land::new(&map)) })
+    }
+
+    /// Before anything is laid: how all track of this city looks.
+    pub(crate) fn like(&mut self, change: impl FnOnce(&mut track::Fields)) {
+        change(&mut self.state.track.fields);
+        self.nets = Nets::new(&self.state.track);
+    }
+    /// As if it had always been like this: nothing to undo.
+    pub(crate) fn settled(&mut self) {
+        (self.done, self.undone) = (vec![], vec![]);
     }
 
     pub(crate) fn from_state(map: Map, state: State) -> Self {
         let nets = Nets::new(&state.track);
         let ground = Ground::new(state.land(), &state.track, nets.solved());
         let decks = Decks::new(nets.solved());
-        Self { map, state, nets, decks, ground, hour: NOON, revision: 0, laid: 0, stood: 0, done: vec![], undone: vec![] }
+        Self { map, state, nets, decks, ground, hour: NOON, berths: BTreeMap::new(), thrown: 0, turn: 0, revision: 0, laid: 0, stood: 0, done: vec![], undone: vec![] }
     }
     pub(crate) fn state(&self) -> &State {
         &self.state
@@ -275,8 +329,33 @@ impl City {
     pub fn solved(&self) -> &Solved {
         self.nets.solved()
     }
-    pub fn switches(&self) -> &BTreeMap<u32, usize> {
+    pub fn switches(&self) -> &Switches {
         &self.state.switches
+    }
+    pub fn auto(&self) -> &BTreeSet<End> {
+        &self.state.auto
+    }
+    /// Leaves out what is set at places without a choice.
+    pub(crate) fn sound(&mut self) {
+        prune(&mut self.state.switches, self.nets.solved());
+        let solved = self.nets.solved();
+        self.state.auto.retain(|e| solved.piece(e.0).is_some_and(|p| p.points().contains(&e.1)));
+    }
+    /// How a point is set, among the ways from there.
+    pub fn switch(&self, at: End) -> usize {
+        let n = self.solved().piece(at.0).map_or(1, |p| p.from(at.1).len()).max(1);
+        self.state.switches.get(&at).copied().unwrap_or(0) % n
+    }
+    /// Trains that run set points too. Nobody changed the city.
+    pub fn push(&mut self, switches: Switches) {
+        self.state.switches = switches;
+        self.thrown += 1;
+    }
+    pub fn turn(&self) -> u64 {
+        self.turn
+    }
+    pub fn thrown(&self) -> u64 {
+        self.thrown
     }
     pub fn trains(&self) -> &BTreeMap<u32, Stock> {
         &self.state.trains
@@ -296,7 +375,7 @@ impl City {
         self.revision
     }
 
-    /// The same, but only for the track, the train and the junctions.
+    /// The same, but only for the track and the trains.
     pub fn laid(&self) -> u64 {
         self.laid
     }
@@ -341,8 +420,8 @@ impl City {
     /// Another city in the place of this one. For everyone who watches the
     /// revision, that is a change like any other.
     pub fn become_city(&mut self, new: Self) {
-        let (revision, laid, stood) = (self.revision + 1, self.laid + 1, self.stood + 1);
-        *self = Self { revision, laid, stood, ..new };
+        let (revision, laid, stood, thrown) = (self.revision + 1, self.laid + 1, self.stood + 1, self.thrown + 1);
+        *self = Self { revision, laid, stood, thrown, turn: self.turn + 1, ..new };
     }
 
     // ---- Changes ----
@@ -356,12 +435,13 @@ impl City {
     /// The same, as part of a stroke: a slider that is being dragged is one
     /// step to undo.
     pub fn apply_in(&mut self, command: Command, stroke: Option<u64>) -> Result<Vec<u32>, String> {
-        let throws = matches!(command, Command::Switch(..));
+        let (throws, train) = (matches!(command, Command::Switch(..) | Command::Auto(..)), matches!(command, Command::Train(..)));
         let (state, new) = self.changed(command)?;
-        if throws {
+        if throws || train {
             if state != self.state {
                 self.state = state;
-                self.laid += 1;
+                self.thrown += throws as u64;
+                self.laid += train as u64;
                 self.revision += 1;
             }
             return Ok(new);
@@ -400,13 +480,14 @@ impl City {
             pieces,
             things,
             switches: self.state.switches.keys().chain(state.switches.keys()).map(|k| (*k, [&self.state, &state].map(|s| s.switches.get(k).copied()))).filter(|s| s.1[0] != s.1[1]).collect(),
-            trains: (state.trains != self.state.trains).then(|| [self.state.trains.clone(), state.trains.clone()]),
+            auto: [self.state.auto.difference(&state.auto).copied().collect(), state.auto.difference(&self.state.auto).copied().collect()],
             cars: (state.cars != self.state.cars).then_some([self.state.cars, state.cars]),
             land: differing(self.state.land(), state.land()),
             water: (state.land().water != self.state.land().water).then_some([self.state.land().water, state.land().water]),
             stroke,
         };
-        self.laid += (!step.pieces.is_empty() || !step.switches.is_empty() || step.trains.is_some()) as u64;
+        self.laid += !step.pieces.is_empty() as u64;
+        self.thrown += !step.switches.is_empty() as u64;
         self.stood += !step.things.is_empty() as u64;
         self.state = state;
         if let Some(n) = nets {
@@ -479,12 +560,13 @@ impl City {
                 None => _ = self.state.switches.remove(id),
             }
         }
+        let [went, came] = if on { [&step.auto[0], &step.auto[1]] } else { [&step.auto[1], &step.auto[0]] };
+        went.iter().for_each(|e| _ = self.state.auto.remove(e));
+        self.state.auto.extend(came);
         // One that was set after it was laid.
         for id in changes.iter().filter(|c| c.1.is_none()).filter_map(|c| Some(c.0.as_ref()?.id)) {
-            self.state.switches.remove(&id);
-        }
-        if let Some(t) = &step.trains {
-            self.state.trains = t[on as usize].clone();
+            self.state.switches.retain(|e, _| e.0 != id);
+            self.state.auto.retain(|e| e.0 != id);
         }
         if let Some(n) = step.cars {
             self.state.cars = n[on as usize];
@@ -500,7 +582,8 @@ impl City {
             self.decks = Decks::new(self.nets.solved());
         }
         self.settle();
-        self.laid += (!changes.is_empty() || !step.switches.is_empty() || step.trains.is_some()) as u64;
+        self.laid += !changes.is_empty() as u64;
+        self.thrown += !step.switches.is_empty() as u64;
         self.revision += 1;
     }
 
@@ -563,11 +646,18 @@ impl City {
                 self.take(&mut s, &ids);
                 new = self.put(&mut s, &what, put, true)?;
             }
-            Command::Switch(id, way) => {
-                if s.track.piece(id).is_none() {
-                    return Err("This piece is gone.".into());
+            Command::Switch(at, way) => {
+                let p = self.solved().piece(at.0).ok_or("This piece is gone.")?;
+                if !p.points().contains(&at.1) || way >= p.from(at.1).len() {
+                    return Err("There is nothing to switch there.".into());
                 }
-                if way == 0 { s.switches.remove(&id) } else { s.switches.insert(id, way) };
+                if way == 0 { s.switches.remove(&at) } else { s.switches.insert(at, way) };
+            }
+            Command::Auto(at, on) => {
+                if !self.solved().piece(at.0).is_some_and(|p| p.points().contains(&at.1)) {
+                    return Err("There is nothing to switch there.".into());
+                }
+                if on { s.auto.insert(at) } else { s.auto.remove(&at) };
             }
             Command::Train(_, Some(t)) if self.solved().is_road(t.piece) => return Err("Trains need rails.".into()),
             Command::Train(id, Some(t)) => _ = s.trains.insert(id, t),
@@ -603,7 +693,8 @@ impl City {
             Arc::make_mut(&mut s.things).retain(|id, _| !ids.contains(id));
         }
         s.track.pieces.retain(|p| !ids.contains(&p.id));
-        s.switches.retain(|id, _| !ids.contains(id));
+        s.switches.retain(|e, _| !ids.contains(&e.0));
+        s.auto.retain(|e| !ids.contains(&e.0));
         s.track.pieces.retain_mut(|p| {
             let lost = p.on.is_some_and(|a| ids.contains(&a.to.0)) || matches!(p.kind, Kind::Link { to } if ids.contains(&to.0));
             !lost || loosen(p, self.solved())
@@ -636,7 +727,8 @@ impl City {
                 p.on = Some(Attach { to, mine: mine.1 });
             }
         }
-        s.switches.extend(what.switches.iter().filter_map(|(id, w)| Some((*ids.get(id)?, *w))));
+        s.switches.extend(what.switches.iter().filter_map(|(e, w)| Some((End(*ids.get(&e.0)?, e.1), *w))));
+        s.auto.extend(what.auto.iter().filter_map(|e| Some(End(*ids.get(&e.0)?, e.1))));
         s.track.pieces.extend(pieces);
         s.track.pieces.sort_by_key(|p| p.id);
         let mut new: Vec<u32> = ids.into_values().collect();
@@ -964,7 +1056,7 @@ impl City {
 
 /// The shortest way between two level ends with a curve, a straight and another
 /// curve. One that just bends would be far too tight for fast trains.
-fn around(from: Port, to: Port, radius: f64) -> Option<Vec<(Kind, Own)>> {
+pub(crate) fn around(from: Port, to: Port, radius: f64) -> Option<Vec<(Kind, Own)>> {
     if from.pitch.abs() > 0.01 || to.pitch.abs() > 0.01 {
         return None;
     }
@@ -1006,7 +1098,7 @@ fn mixes(track: &Track, p: &Piece) -> Result<(), String> {
 /// The fields that make track look the way it does, without its shape and
 /// without what it does to trains.
 pub fn looks(own: &Own) -> Own {
-    own.iter().filter(|(k, _)| !matches!(k.as_str(), "radius" | "angle" | "tilt" | "drive" | "pace" | "shed")).map(|(k, v)| (k.clone(), v.clone())).collect()
+    own.iter().filter(|(k, _)| !matches!(k.as_str(), "radius" | "angle" | "tilt" | "drive" | "pace" | "shed" | "wait")).map(|(k, v)| (k.clone(), v.clone())).collect()
 }
 
 fn lay(track: &mut Track, solved: &Solved, pieces: Vec<Laid>) -> Result<Vec<u32>, String> {
@@ -1087,8 +1179,6 @@ impl Step {
             format!("removing {}", names(&old, &fell))
         } else if !other.is_empty() || !reworked.is_empty() {
             format!("a change of {}", names(&other, &reworked))
-        } else if let Some([a, b]) = &self.trains {
-            if a.len() < b.len() { "putting a train on the track" } else if a.len() > b.len() { "putting a train away" } else { "a change of a train" }.to_string()
         } else if self.cars.is_some() {
             "the number of cars".to_string()
         } else if self.water.is_some() {
@@ -1114,11 +1204,11 @@ impl Step {
         }
         join(&mut self.pieces, next.pieces, |p| p.id);
         join(&mut self.things, next.things, |t| t.id);
+        for (all, more) in self.auto.iter_mut().zip(next.auto) {
+            all.extend(more);
+        }
         for (id, [a, b]) in next.switches {
             self.switches.entry(id).and_modify(|s| s[1] = b).or_insert([a, b]);
-        }
-        if let Some([a, b]) = next.trains {
-            self.trains = Some([self.trains.take().map_or(a, |t| { let [a, _] = t; a }), b]);
         }
         if let Some([a, b]) = next.cars {
             self.cars = Some([self.cars.map_or(a, |t| t[0]), b]);
@@ -1253,7 +1343,11 @@ mod tests {
                     Command::Place(part, mine.filter(|_| turn % 2 == 0).map_or(Put::Ground(spot, yaw), |mine| Put::Join { mine, to }))
                 }
                 (5, Some(_), _) => Command::Move(few, Put::Ground(spot, yaw)),
-                (6, Some(i), _) => Command::Switch(i, dice(3)),
+                (6, ..) => {
+                    let all: Vec<End> = c.solved().pieces.iter().flat_map(|p| p.points().into_iter().map(|k| End(p.id, k))).collect();
+                    if all.is_empty() { continue }
+                    Command::Switch(all[dice(all.len())], dice(2))
+                }
                 (7, ..) => Command::Dab(Dab { at: glam::Vec2::new(dice(700) as f32 - 350.0, dice(700) as f32 - 350.0), radius: 5.0 + dice(60) as f32, way: [Way::Raise(dice(30) as f32 - 12.0), Way::Smooth(0.5), Way::Paint(Paint::Sand)][dice(3)] }),
                 (9, ..) => Command::Lay(vec![Laid::new([straight(0.0), Kind::Meet { length: Len::Units(1.0), arms: 4 }][dice(2)].clone(), road(1), end.filter(|_| dice(2) == 0).map_or(On::Ground(spot, yaw), On::End))]),
                 (11, ..) => Command::Place(Arc::new(Blueprint { things: vec![thing(What::House(houses[dice(houses.len())].clone())), thing(What::Prop(crate::Prop::ALL[dice(12)]))], ..Default::default() }), Put::Ground(spot, yaw)),
@@ -1284,14 +1378,14 @@ mod tests {
                 saw.push(c.state.clone());
                 kinds[which] += 1;
             }
-            assert!(c.switches().keys().all(|k| c.track().piece(*k).is_some()));
+            assert!(c.switches().keys().all(|k| c.track().piece(k.0).is_some()));
             afresh(&c);
         }
         assert!(kinds.iter().all(|n| *n > 5), "{kinds:?}");
         let same = |a: &State, b: &State| a.track.pieces == b.track.pieces && a.trains == b.trains && a.cars == b.cars && a.things == b.things && a.land == b.land;
         for s in saw.iter().rev().skip(1) {
             assert!(c.undo());
-            assert!(same(&c.state, s) && c.switches().keys().all(|k| c.track().piece(*k).is_some()));
+            assert!(same(&c.state, s) && c.switches().keys().all(|k| c.track().piece(k.0).is_some()));
         }
         assert!(!c.undo() && c.track().pieces.is_empty() && c.things().is_empty());
         for s in saw.iter().skip(1) {
@@ -1331,7 +1425,7 @@ mod tests {
         let a = c.apply(one(hall, On::End(End(j, 1)))).unwrap()[0];
         let b = c.apply(one(Kind::Curve { left: false, rise: 0.0 }, On::End(End(j, 2)))).unwrap()[0];
         let l = c.apply(one(straight(0.0), On::End(End(b, 1)))).unwrap()[0];
-        c.apply(Command::Switch(j, 1)).unwrap();
+        c.apply(Command::Switch(End(j, 0), 1)).unwrap();
         set(&[j, a, b, l])
     }
 

@@ -11,7 +11,7 @@ use std::collections::{BTreeSet, HashMap};
 
 /// Goes up when a file from before could not be read anymore, together with a
 /// new step in `update` and a file of the old format in `tests/saves`.
-pub const VERSION: u64 = 5;
+pub const VERSION: u64 = 6;
 const GAME: &str = "TrackGame";
 
 impl City {
@@ -21,10 +21,10 @@ impl City {
 
     /// The same, to be done somewhere else: a large city takes a moment.
     pub fn saver(&self) -> impl FnOnce() -> String + Send + 'static {
-        let (map, state, hour) = (*self.map(), self.state().clone(), self.hour);
+        let (map, state, hour, berths) = (*self.map(), self.state().clone(), self.hour, self.berths.clone());
         move || {
-            let State { track, switches, trains, cars, things, land } = state;
-            json!({ "game": GAME, "version": VERSION, "map": map.size(), "track": track, "switches": switches, "trains": trains, "hour": hour, "cars": cars, "stands": Stands::of(things.values()), "land": land.as_ref().map(crate::Land::save) }).to_string()
+            let State { track, switches, auto, trains, cars, things, land } = state;
+            json!({ "game": GAME, "version": VERSION, "map": map.size(), "track": track, "switches": switches.iter().collect::<Vec<_>>(), "auto": auto, "trains": trains, "berths": berths, "hour": hour, "cars": cars, "stands": Stands::of(things.values()), "land": land.as_ref().map(crate::Land::save) }).to_string()
         }
     }
 
@@ -33,6 +33,7 @@ impl City {
         let mut all = read(text)?;
         let map = Map::new(all["map"].as_f64().ok_or("This city has no map.")? as f32)?;
         let hour = all["hour"].as_f64().filter(|h| (0.0..24.0).contains(h)).map_or(crate::city::NOON, |h| h as f32);
+        let berths = serde_json::from_value(all["berths"].take()).unwrap_or_default();
         let (land, stands) = (all["land"].take(), all["stands"].take());
         let mut state: State = serde_json::from_value(all.take()).map_err(|e| format!("This city cannot be read: {e}"))?;
         state.land = Some(crate::Land::load(&map, &land)?);
@@ -43,7 +44,8 @@ impl City {
         state.track.next = state.track.pieces.iter().map(|p| p.id).chain(state.things.keys().copied()).max().unwrap_or(0).max(state.track.next);
         state.track.check()?;
         let mut city = Self::from_state(map, state);
-        city.hour = hour;
+        (city.hour, city.berths) = (hour, berths);
+        city.sound();
         Ok(city)
     }
 }
@@ -61,6 +63,7 @@ impl Blueprint {
         let mut like = City::default().track().clone_empty();
         like.pieces = b.pieces.clone();
         like.check()?;
+        crate::city::prune(&mut b.switches, &like.solve());
         Ok(b)
     }
 }
@@ -137,6 +140,14 @@ fn update(mut all: Value, version: u64) -> Value {
     if version < 5 && let Some(t) = all.get_mut("train").map(Value::take).filter(|t| !t.is_null()) {
         all["trains"] = json!({ "1": t });
     }
+    // Version 5 set a junction as a whole. That counted for all of its points.
+    if version < 6 {
+        for path in ["/switches", "/blueprint/switches"] {
+            if let Some(v) = all.pointer_mut(path) && let Value::Object(old) = v.take() {
+                *v = old.iter().filter_map(|(id, way)| Some((id.parse::<u32>().ok()?, way))).flat_map(|(id, way)| (0..12).map(move |k| json!([[id, k], way]))).collect();
+            }
+        }
+    }
     all
 }
 
@@ -163,7 +174,6 @@ mod tests {
         let ids = c.apply(Command::Lay(City::example())).unwrap();
         c.apply(Command::Remove([ids[4]].into())).unwrap();
         c.apply(Command::Lay(c.close(None).unwrap())).unwrap();
-        c.apply(Command::Switch(ids[0], 1)).unwrap();
         c.apply(Command::Train(1, Some(Stock { piece: ids[2], cars: 3, speed: 140.0, made: vec![] }))).unwrap();
         for (x, by) in [(0.0, 12.0), (150.0, -9.0)] {
             c.apply(Command::Dab(Dab { at: Vec2::new(x, 40.0), radius: 45.0, way: Way::Raise(by) })).unwrap();
@@ -181,6 +191,12 @@ mod tests {
         let first = Laid { on: On::Ground(glam::DVec3::new(-1500.0, 1800.0, 0.0), 0.0), ..ride(Kind::Station { length: Len::Units(3.0), sides: track::Sides::Left, platform: 40.0 }, &[]) };
         let ids = c.apply(Command::Lay(vec![first, ride(Kind::Loop { radius: 70.0, shift: 40.0 }, &[]), ride(Kind::Straight { length: Len::Units(3.0), rise: 100.0 }, &[("drive", "lift".into()), ("pace", 7.0.into())])])).unwrap();
         c.apply(Command::Train(2, Some(Stock { piece: ids[0], cars: 4, speed: 140.0, made: vec![] }))).unwrap();
+        // A junction with a point that is set.
+        let fork = Kind::Junction { fork: track::Fork::Left, length: Len::Units(1.0) };
+        let ids = c.apply(Command::Lay(vec![Laid::new(fork, Own::new(), On::Ground(glam::DVec3::new(1200.0, 1500.0, 0.0), 0.0))])).unwrap();
+        c.apply(Command::Switch(track::End(ids[0], 0), 1)).unwrap();
+        c.apply(Command::Auto(track::End(ids[0], 0), true)).unwrap();
+        c.berths.insert(1, crate::Berth { piece: 5, inside: false });
         c.hour = 21.5;
         // Two houses that look the same, and a tree.
         let at = |what, x: f64| Thing { id: 0, what, at: glam::DVec3::X * x, yaw: 30.0 };
@@ -208,7 +224,8 @@ mod tests {
     fn version_1_can_be_read() {
         let c = City::load(include_str!("../tests/saves/city-1.json")).unwrap();
         assert_eq!((c.track().pieces.len(), c.solved().open.len(), c.map().size()), (18, 0, 500.0));
-        assert_eq!((c.switches().len(), c.trains()[&1].cars), (1, 3));
+        // It was a straight, so there is nothing to set.
+        assert_eq!((c.switches().len(), c.trains()[&1].cars), (0, 3));
         assert!(c.ground().land() == &crate::Land::new(c.map()));
         let b = Blueprint::load(include_str!("../tests/saves/blueprint-1.json")).unwrap();
         let mut c = c;
@@ -259,6 +276,20 @@ mod tests {
         assert_eq!(Blueprint::load(include_str!("../tests/saves/blueprint-5.json")).unwrap().pieces.len(), 8);
     }
 
+    /// Every point of a junction by itself, and where trains are.
+    #[test]
+    fn version_6_can_be_read() {
+        let c = City::load(include_str!("../tests/saves/city-6.json")).unwrap();
+        assert_eq!((c.track().pieces.len(), c.switches().len(), c.auto().len(), c.berths[&1].piece), (25, 1, 1, 5));
+        Blueprint::load(include_str!("../tests/saves/blueprint-6.json")).unwrap();
+        // The older way to say it, about a junction and about what is none.
+        let (id, port) = c.switches().keys().map(|e| (e.0, e.1)).next().unwrap();
+        let old = update(json!({ "switches": { id.to_string(): 1, "1": 1 } }), 5);
+        let mut all: crate::Switches = serde_json::from_value::<Vec<(track::End, usize)>>(old["switches"].clone()).unwrap().into_iter().collect();
+        crate::city::prune(&mut all, c.solved());
+        assert_eq!(all, crate::Switches::from([(track::End(id, port), 1)]));
+    }
+
     #[test]
     #[ignore = "writes the files for the test above when there is a new version"]
     fn write_files() {
@@ -274,8 +305,8 @@ mod tests {
     fn bad_files_are_refused() {
         let good = city().save();
         for (from, to, why) in [
-            ("\"version\":5", "\"version\":99", "newer"),
-            ("\"version\":5", "\"version\":null", "which version"),
+            ("\"version\":6", "\"version\":99", "newer"),
+            ("\"version\":6", "\"version\":null", "which version"),
             ("TrackGame", "Other", "not a file"),
             ("\"map\":500.0", "\"map\":5.0", "between"),
             ("\"gauge\":16.5", "\"gauge\":-3", "gauge"),

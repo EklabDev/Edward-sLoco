@@ -56,11 +56,11 @@ shot target/play/junction-4-back.png
 click
 expect open 2
 wait 0.3
-# The round button sets the junction, and undo is for the track only.
+# A click on its bar sets the junction, and undo is for the track only.
 key Escape
 wait 0.3
 expect way 0
-on Junction 8
+on Bar 8 0
 click
 expect way 1
 expect said set: left

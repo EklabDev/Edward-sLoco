@@ -9,6 +9,7 @@ use crate::site::{self, Site, Work};
 use crate::rails::Survey;
 use crate::steps::{self, Steps};
 use crate::streets::{Streets, seats};
+use crate::bars::{self, Bars};
 use crate::train::{self, Yard};
 use crate::{Ask, Pointer, Town};
 use bevy::ecs::system::SystemParam;
@@ -79,7 +80,7 @@ struct Seen<'w> {
     shop: Res<'w, crate::shop::Shop>,
     pointer: Res<'w, Pointer>,
     pad: Res<'w, Pad>,
-    signs: Res<'w, crate::lay::Signs>,
+    bars: ResMut<'w, Bars>,
     time: Res<'w, Time<Real>>,
 }
 
@@ -128,9 +129,15 @@ impl Hand<'_> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard: ResMut<Yard>, mut site: ResMut<Site>, mut ask: MessageWriter<Ask>, mut memory: Local<Memory>, mut marks: ResMut<Marks>) -> Result {
+fn panels(mut contexts: EguiContexts, mut seen: Seen, mut lay: ResMut<Lay>, mut yard: ResMut<Yard>, mut site: ResMut<Site>, mut ask: MessageWriter<Ask>, mut memory: Local<Memory>, mut marks: ResMut<Marks>) -> Result {
     let ctx = contexts.ctx_mut()?;
     marks.at.clear();
+    // Told again in this frame, if the mouse is still there.
+    let hint = ctx.data_mut(|d| d.remove_temp::<Option<track::End>>(egui::Id::new("point"))).flatten();
+    if seen.bars.hint != hint {
+        seen.bars.hint = hint;
+    }
+    let seen = seen;
     if seen.shop.hides() {
         return Ok(());
     }
@@ -152,10 +159,12 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
     } else if let View::Auto { id, seat, .. } = *seen.view {
         drives(ctx, id, seat, &seen.streets, &mut hand);
     } else {
-        signs(ctx, &seen, &mut hand);
+        points(ctx, &seen, &mut hand);
+        menu(ctx, town, &mut lay, &mut hand);
         toolbox(ctx, memory, &seen, &mut lay, &mut yard, &mut hand);
         editor(ctx, memory, town, &seen.kit, &mut lay, &mut yard, &mut hand);
         things(ctx, memory, town, &seen.kit, &lay, &mut hand);
+        depot(ctx, town, &lay, &mut yard, &mut hand);
         building(ctx, memory, town, &seen.kit, &lay, &mut site, &mut hand);
         if lay.tool == Tool::Land {
             land(ctx, memory, town, &mut lay, &mut hand);
@@ -227,8 +236,11 @@ fn panels(mut contexts: EguiContexts, seen: Seen, mut lay: ResMut<Lay>, mut yard
 fn help(ctx: &egui::Context, lay: &Lay, town: &Town, pad: bool) {
     egui::Window::new("Help").anchor(Align2::CENTER_BOTTOM, [0.0, -12.0]).title_bar(false).resizable(false).show(ctx, |ui| {
         ui.label(words(match lay.tool {
+            Tool::Select if lay.carries() => "Click to put it down. R: turn. Esc: leave it where it was.",
+            Tool::Select if lay.several => "Click everything that you want, or draw a frame around it. Then drag it, or right-click for more.",
+            Tool::Select if lay.chosen.len() > 1 => "Drag to move them together. Right-click: bridge the gap between two, and more. R: turn. Shift and click: one more or less.",
             Tool::Select if lay.chosen.is_empty() => "Click something to choose it, or a train or a car to ride in it. Shift and drag draws a frame.",
-            Tool::Select => "Drag to move it. R: turn. L: everything connected. Shift and click: one more or less.",
+            Tool::Select => "Drag to move it. R: turn. Right-click: more. Shift and click: one more or less.",
             Tool::Draw if lay.is_road() => "Hold the mouse button and draw a road. Begin or finish at an arrow to join one there.",
             Tool::Draw => "Hold the mouse button and draw. Begin or finish at an arrow to join track there.",
             Tool::Join => "Click one arrow, and then another one or the middle of other track. There, it makes a junction.",
@@ -326,6 +338,14 @@ fn cities(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, hand: &mut Hand
             for (name, size) in [("Small", 500.0), ("Usual", 1000.0), ("Large", 2000.0)] {
                 if hand.button(ui, !crate::DEMO || size <= crate::DEMO_MAP, name, &format!("{size} m wide")) {
                     leave(hand, Ask::New(size), &mut memory.cities);
+                }
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Model cities:");
+            for (i, (name, about)) in world::models::ALL.iter().enumerate() {
+                if hand.button(ui, true, name, about) {
+                    leave(hand, Ask::Model(i), &mut memory.cities);
                 }
             }
         });
@@ -461,6 +481,15 @@ fn settings(ctx: &egui::Context, seen: &Seen, hand: &mut Hand) {
                 }
                 tick(ui, &mut now.mute, "Mute");
             });
+            ui.horizontal(|ui| {
+                ui.label("Music");
+                let mut loud = now.music * 100.0;
+                let r = ui.add(egui::Slider::new(&mut loud, 0.0..=100.0).step_by(5.0).suffix(" %"));
+                mark(ui, "Music".into(), &r);
+                if r.changed() {
+                    now.music = loud / 100.0;
+                }
+            });
             ui.separator();
             ui.strong("Mouse and controller");
             ui.horizontal(|ui| {
@@ -471,6 +500,7 @@ fn settings(ctx: &egui::Context, seen: &Seen, hand: &mut Hand) {
                 }
             });
             tick(ui, &mut now.flip, "Up and down the other way");
+            tick(ui, &mut now.blue, "Blue bars for the other ways of junctions");
             let r = egui::CollapsingHeader::new(format!("Achievements: {} of {}", now.won.len(), crate::awards::ALL.len())).id_salt("won").show(ui, |ui| {
                 for (id, title, text) in crate::awards::ALL {
                     let won = now.won.contains(id);
@@ -604,6 +634,14 @@ fn toolbox(ctx: &egui::Context, memory: &mut Memory, seen: &Seen, lay: &mut Lay,
                 }
             }
         });
+        if lay.tool == Tool::Select {
+            let mut on = lay.several;
+            let r = ui.checkbox(&mut on, "Choose several").on_hover_text("Every click chooses one more, and a drag draws a frame. The same as holding Shift");
+            hand.mark("Choose several", &r);
+            if r.clicked() {
+                hand.asked.push(Ask::Several(on));
+            }
+        }
         if lay.tool == Tool::Draw {
             ui.horizontal(|ui| {
                 ui.label("Draw");
@@ -780,38 +818,138 @@ fn choose(r: &egui::Response, lay: &mut Lay, hand: &mut Hand, ask: Ask) {
     }
 }
 
-/// A button at every junction, with an arrow for the way it is set.
-fn signs(ctx: &egui::Context, seen: &Seen, hand: &mut Hand) {
+/// What the bar under the mouse is, and what a click does.
+fn points(ctx: &egui::Context, seen: &Seen, hand: &mut Hand) {
+    let city = &seen.town.city;
     let k = ctx.zoom_factor();
-    for s in &seen.signs.0 {
-        let Some(p) = seen.town.city.solved().piece(s.id) else { continue };
-        let (at, id) = (egui::pos2(s.at.x / k, s.at.y / k), egui::Id::new(("junction", s.id)));
-        // Panels are in front of the world.
-        if ctx.layer_id_at(at).is_some_and(|l| l.id != id && l.order != egui::Order::Background) {
-            continue;
-        }
-        let (sides, n) = (sim::sides(p, None), sim::ways(p));
-        let now = seen.town.city.switches().get(&s.id).copied().unwrap_or(0) % n;
-        egui::Area::new(id).order(egui::Order::Middle).pivot(Align2::CENTER_CENTER).fixed_pos(at).constrain(false).show(ctx, |ui| {
-            let (rect, r) = ui.allocate_exact_size(egui::vec2(28.0, 28.0), egui::Sense::click());
-            let (c, orange) = (rect.center(), Color32::from_rgb(255, 140, 25));
-            ui.painter().circle(c, 13.0, if r.hovered() { orange } else { Color32::WHITE }, egui::Stroke::new(2.0, Color32::from_rgb(40, 50, 65)));
-            let v = egui::vec2(s.way.x, s.way.y);
-            ui.painter().arrow(c - v * 8.0, v * 16.0, egui::Stroke::new(3.0, if r.hovered() { Color32::WHITE } else { Color32::from_rgb(35, 110, 225) }));
-            hand.mark(&format!("Junction {}", s.id), &r);
-            let tip = format!("Junction: {}. Click for {}.", sides.get(now).map_or(String::new(), |s| s.to_lowercase()), sides.get((now + 1) % n).map_or("the next way".into(), |s| s.to_lowercase()));
-            if r.on_hover_text(tip).clicked() {
-                hand.asked.push(Ask::Throw(s.id, (now + 1) % n));
+    for b in &seen.bars.all {
+        let now = city.switch(b.at);
+        for (i, at) in b.seen.iter().enumerate().filter_map(|(i, p)| Some((i, (*p)?))) {
+            // Panels are in front of the world.
+            let at = egui::pos2(at.x / k, at.y / k);
+            if ctx.layer_id_at(at).is_none_or(|l| l.order == egui::Order::Background) {
+                hand.marks.at.insert(if i == now { format!("Bar {} {}", b.at.0, b.at.1) } else { format!("Blue bar {} {}", b.at.0, b.at.1) }, Vec2::new(at.x, at.y));
             }
-        });
+        }
+    }
+    let Some(((at, way), mouse)) = seen.bars.over.zip(seen.pointer.at) else { return };
+    let Some(p) = city.solved().piece(at.0) else { return };
+    let (sides, now) = (sim::sides(p, at.1), city.switch(at));
+    let name = |i: usize| sides.get(i).map_or("the next way".into(), |s| s.to_lowercase());
+    let to = if way == now { (way + 1) % sides.len().max(1) } else { way };
+    let mode = if city.auto().contains(&at) { "automatic" } else { "manual" };
+    let text = format!("Now {}, {mode}. Click: {}. Right-click: more.", name(now), name(to));
+    ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("point tip")));
+    let words = p.layout_no_wrap(text, egui::FontId::proportional(14.0), Color32::WHITE);
+    let size = words.size() + egui::vec2(14.0, 8.0);
+    let screen = ctx.content_rect();
+    let corner = egui::pos2((mouse.x / k + 14.0).min(screen.right() - size.x - 4.0), (mouse.y / k + 18.0).min(screen.bottom() - size.y - 4.0));
+    p.rect_filled(egui::Rect::from_min_size(corner, size), 4.0, Color32::from_black_alpha(215));
+    p.galley(corner + egui::vec2(7.0, 4.0), words, Color32::WHITE);
+}
+
+/// The two ways that a point can work.
+fn modes(ui: &mut egui::Ui, town: &Town, at: track::End, hand: &mut Hand) {
+    let auto = town.city.auto().contains(&at);
+    let dot = |c: [f32; 3]| Color32::from_rgb((c[0] * 255.0) as u8, (c[1] * 255.0) as u8, (c[2] * 255.0) as u8);
+    for (on, name, color, tip) in [(false, "Manual", bars::YELLOW, "Stays as you set it. A yellow bar"), (true, "Automatic", bars::GREEN, "Goes to its next way after every train. A green bar")] {
+        let r = ui.add(egui::Button::new(RichText::new(name).color(if auto == on { dot(color) } else { ui.visuals().text_color() })).selected(auto == on));
+        hand.mark(name, &r);
+        if r.on_hover_text(tip).clicked() && auto != on {
+            hand.asked.push(Ask::Auto(at, on));
+        }
     }
 }
 
-/// The ways of a junction, to choose one.
-fn sides(ui: &mut egui::Ui, town: &Town, id: u32, from: Option<usize>, large: bool, hand: &mut Hand) {
-    let Some(p) = town.city.solved().piece(id) else { return };
-    let mut all: Vec<(usize, String)> = sim::sides(p, from).into_iter().enumerate().collect();
-    let now = town.city.switches().get(&id).copied().unwrap_or(0) % all.len().max(1);
+/// What the right button opens: everything that can be done with what is chosen.
+fn menu(ctx: &egui::Context, town: &Town, lay: &mut Lay, hand: &mut Hand) {
+    let Some(m) = &mut lay.menu else { return };
+    let (k, fresh) = (ctx.zoom_factor(), std::mem::take(&mut m.fresh));
+    let (at, bridge) = (egui::pos2(m.at.x / k, m.at.y / k), m.bridge.clone());
+    let n = lay.chosen.len();
+    let one = lay.chosen.iter().next().copied().filter(|_| n == 1);
+    let piece = one.and_then(|id| town.city.track().piece(id));
+    let thing = one.and_then(|id| town.city.things().get(&id));
+    let point = m.point;
+    if let Some(p) = point {
+        let before = hand.asked.len();
+        let shown = egui::Area::new(egui::Id::new("menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+            egui::Frame::popup(ui.style()).show(ui, |ui| {
+                ui.label(RichText::new("This point of the junction").strong());
+                ui.horizontal(|ui| sides(ui, town, p, false, hand));
+                ui.horizontal(|ui| modes(ui, town, p, hand));
+            });
+        });
+        if hand.asked.len() > before || !fresh && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !shown.response.rect.contains(p))) {
+            lay.menu = None;
+        }
+        return;
+    }
+    let shown = egui::Area::new(egui::Id::new("menu")).order(egui::Order::Foreground).fixed_pos(at).constrain(true).show(ctx, |ui| {
+        egui::Frame::popup(ui.style()).show(ui, |ui| {
+            ui.set_width(210.0);
+            let title = match (piece, thing) {
+                (Some(p), _) => town.city.track().name(p),
+                (_, Some(t)) => t.name().into(),
+                _ if n > 0 => format!("{n} pieces"),
+                _ => "Nothing is chosen".into(),
+            };
+            ui.label(RichText::new(title).strong());
+            let mut row = |ui: &mut egui::Ui, on: bool, text: &str, key: &str, ask: Ask| {
+                let r = ui.add_enabled(on, egui::Button::new(if ask == Ask::Bridge && on { RichText::new(text).strong().color(Color32::from_rgb(255, 205, 60)) } else { text.into() }).shortcut_text(key).frame(false).min_size(egui::vec2(210.0, 24.0)));
+                // Others have the same names in their panels.
+                hand.mark(&format!("Menu {text}"), &r);
+                if r.clicked() {
+                    hand.asked.push(ask);
+                }
+            };
+            if let Some(b) = &bridge {
+                row(ui, b.is_ok(), "Bridge the gap", "J", Ask::Bridge);
+                if let Err(e) = b {
+                    ui.label(RichText::new(e).weak());
+                }
+                ui.separator();
+            } else if piece.is_some() {
+                ui.label(RichText::new("Shift and click another track, then right-click to bridge the two.").weak());
+                ui.separator();
+            }
+            if let Some(Thing { id, what: What::House(_), .. }) = thing {
+                row(ui, true, "Change this building", "B", Ask::Open(*id));
+            }
+            if let Some(p) = piece {
+                if town.city.solved().piece(p.id).is_some_and(|p| p.points().len() == 1) {
+                    row(ui, true, "Switch the junction", "X", Ask::Switch);
+                }
+                row(ui, true, "Lay more like it", "", Ask::Like(p.id));
+            }
+            if n > 0 {
+                row(ui, true, if n > 1 { "Move together" } else { "Move" }, "G", Ask::Carry);
+                row(ui, true, "Turn", "R", Ask::Turn(-15.0));
+                row(ui, true, "Duplicate", "Cmd D", Ask::Duplicate);
+                row(ui, true, "Copy", "Cmd C", Ask::Copy);
+                row(ui, true, "Cut", "Cmd X", Ask::Cut);
+            }
+            row(ui, lay.clip.is_some(), "Paste", "Cmd V", Ask::Paste);
+            if n > 0 {
+                row(ui, true, "Remove", "Delete", Ask::Remove);
+                ui.separator();
+                row(ui, true, "Choose all connected", "L", Ask::Connected);
+            }
+            row(ui, true, if lay.several { "Choose only one" } else { "Choose several" }, "", Ask::Several(!lay.several));
+        });
+    });
+    // A click on another panel closes it too.
+    if !fresh && ctx.input(|i| i.pointer.any_pressed() && i.pointer.interact_pos().is_some_and(|p| !shown.response.rect.contains(p))) {
+        lay.menu = None;
+    }
+}
+
+/// The ways from a point of a junction, to choose one.
+fn sides(ui: &mut egui::Ui, town: &Town, at: track::End, large: bool, hand: &mut Hand) {
+    let Some(p) = town.city.solved().piece(at.0) else { return };
+    let mut all: Vec<(usize, String)> = sim::sides(p, at.1).into_iter().enumerate().collect();
+    let now = town.city.switch(at);
     // From left to right, as they are seen.
     all.sort_by_key(|(i, s)| if s.starts_with("Left") { -(*i as i32) - 100 } else if s.starts_with("Right") { *i as i32 + 100 } else { 0 });
     for (i, name) in all {
@@ -822,8 +960,11 @@ fn sides(ui: &mut egui::Ui, town: &Town, id: u32, from: Option<usize>, large: bo
         }
         let r = ui.add(b);
         hand.mark(&name, &r);
+        if r.hovered() {
+            ui.data_mut(|d| d.insert_temp(egui::Id::new("point"), Some(at)));
+        }
         if r.clicked() {
-            hand.asked.push(Ask::Throw(id, i));
+            hand.asked.push(Ask::Throw(at, i));
         }
     }
 }
@@ -833,7 +974,7 @@ fn ride(ctx: &egui::Context, car: usize, seat: usize, yard: &mut Yard, town: &To
         if let Some(e) = yard.ahead() {
             ui.horizontal(|ui| {
                 ui.label(RichText::new("Next junction").size(17.0).strong());
-                sides(ui, town, e.0, Some(e.1), true, hand);
+                sides(ui, town, e, true, hand);
                 ui.label(RichText::new("Key X").weak());
             });
             ui.separator();
@@ -846,6 +987,9 @@ fn ride(ctx: &egui::Context, car: usize, seat: usize, yard: &mut Yard, town: &To
             drive(ui, yard, town, hand);
             hand.ask(ui, true, "Get out", "Esc", Ask::Leave);
         });
+        if let Some(id) = yard.run().map(|r| r.id) {
+            ui.horizontal(|ui| orders(ui, yard, town, id, hand));
+        }
         if let Some((t, at)) = yard.train().filter(|t| t.coast.is_some()).zip(train::middle(yard)) {
             let under = town.city.ground().height(at.x, at.z);
             ui.label(format!("{:.0} m high   {:.1} G   Fastest: {:.0} km/h", (at.y - under).max(0.0), yard.weight(), t.coast.as_ref().unwrap().fastest * world::SCALE * 3.6));
@@ -895,30 +1039,72 @@ fn trains(ui: &mut egui::Ui, yard: &mut Yard, town: &Town, lay: &Lay, hand: &mut
     let n = yard.cars();
     // For the track that the player works on now.
     let site = Yard::site(town, lay);
+    let coaster = yard.run().is_some_and(|r| r.sort == Sort::Coaster);
     if n == 0 || site.is_some_and(|p| yard.on(town, p).is_none()) {
         hand.ask(ui, site.is_some(), "Put a train on the track", "Key T", Ask::NewTrain);
+    } else if !coaster {
+        hand.ask(ui, true, "Send out another train", "Out of the factory. Key T", Ask::NewTrain);
     }
-    if n == 0 {
-        return;
-    }
-    let coaster = yard.run().is_some_and(|r| r.sort == Sort::Coaster);
-    let all = yard.trains().count();
-    if all > 1 {
+    let Some(id) = yard.run().map(|r| r.id) else { return };
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(format!("{} {id}", if coaster { "Coaster train" } else { "Train" })).strong());
+        let all = yard.trains().count();
+        if all > 1 {
+            hand.ask(ui, true, "Next train", &format!("There are {all}"), Ask::NextTrain);
+        }
+        ui.label(RichText::new(yard.status(town, id)).weak());
+    });
+    if coaster {
         ui.horizontal(|ui| {
-            let at = yard.trains().position(|t| Some(t.0.id) == yard.run().map(|r| r.id)).unwrap_or(0);
-            ui.label(format!("{} {} of {all}", if coaster { "Roller coaster, train" } else { "Train" }, at + 1));
-            hand.ask(ui, true, "Next train", "", Ask::NextTrain);
+            ui.label("Cars");
+            hand.ask(ui, n > 1, "−", "", Ask::Train(n - 1));
+            ui.label(n.to_string());
+            hand.ask(ui, n < train::MOST, "+", "", Ask::Train(n + 1));
+            hand.ask(ui, true, "Put away", "Key T", Ask::Train(0));
         });
     }
-    ui.horizontal(|ui| {
-        ui.label(if coaster { "Cars" } else { "Wagons" });
-        hand.ask(ui, n > 1, "−", "", Ask::Train(n - 1));
-        ui.label((n - !coaster as usize).to_string());
-        hand.ask(ui, n < train::MOST, "+", "", Ask::Train(n + 1));
-        hand.ask(ui, true, "Put away", "Key T", Ask::Train(0));
-    });
     ui.horizontal(|ui| drive(ui, yard, town, hand));
-    hand.ask(ui, true, "Ride in it", "Key F", Ask::Ride);
+    ui.horizontal_wrapped(|ui| {
+        orders(ui, yard, town, id, hand);
+        hand.ask(ui, true, "Ride in it", "Key F", Ask::Ride);
+    });
+}
+
+/// Where a train can be sent.
+fn orders(ui: &mut egui::Ui, yard: &Yard, town: &Town, id: u32, hand: &mut Hand) {
+    let Some((r, t)) = yard.trains().find(|t| t.0.id == id) else { return };
+    if yard.stored(town, id) {
+        hand.ask(ui, true, "Send it out", "Out of the storage", Ask::Depart(id));
+    } else if yard.stands(town, id) {
+        let left = t.coast.as_ref().and_then(|c| c.left()).unwrap_or(t.left());
+        let b = ui.button(format!("Leave now ({:.0} s)", left.ceil()));
+        hand.mark("Leave now", &b);
+        if b.clicked() {
+            hand.asked.push(Ask::Depart(id));
+        }
+    }
+    if r.sort == Sort::Coaster {
+        return;
+    }
+    if t.goal().is_some() {
+        hand.ask(ui, true, "Do not go there", yard.status(town, id).as_str(), Ask::Send(id, None));
+        return;
+    }
+    let (home, store) = (yard.has(town, id, Shed::Factory), yard.has(town, id, Shed::Storage));
+    let mut send = |ui: &mut egui::Ui, on: bool, text: &str, tip: &str, why: &str, shed: Shed| {
+        let b = ui.add_enabled(on, egui::Button::new(text));
+        hand.mark(text, &b);
+        if b.on_hover_text(tip).on_disabled_hover_text(why).clicked() {
+            hand.asked.push(Ask::Send(id, Some(shed)));
+        }
+    };
+    send(ui, home, "To the factory", "It finds the way by itself, and sets the junctions for it", "There is no train factory on this track", Shed::Factory);
+    if !yard.stored(town, id) {
+        send(ui, store, "To the storage", "It finds the way by itself, and stays there until you send it out", "There is no train storage on this track", Shed::Storage);
+    }
+    if !home {
+        hand.ask(ui, true, "Take it off", "There is no factory on this track where it could go", Ask::Lift(id));
+    }
 }
 
 /// Starts and stops the train, and sets its speed.
@@ -1099,7 +1285,7 @@ fn shape(ui: &mut egui::Ui, kind: &mut Kind, own: &mut Own, base: &Fields, unit:
         }
         Kind::Station { length, .. } if f.shed != Shed::None => {
             long(ui, length, unit);
-            ui.label(RichText::new(if f.shed == Shed::Factory { "Trains are built here, and start from here." } else { "Trains stop here and stay, until you send them out again." }).weak());
+            ui.label(RichText::new(if f.shed == Shed::Factory { "Trains are built here, and start from here." } else { "Trains stop here and stay, until you send them out." }).weak());
         }
         Kind::Station { length, sides, platform } => {
             long(ui, length, unit);
@@ -1110,7 +1296,11 @@ fn shape(ui: &mut egui::Ui, kind: &mut Kind, own: &mut Own, base: &Fields, unit:
                 }
             });
             metres(ui, "Width", platform, [15.0, 120.0]);
-            ui.label(RichText::new(if f.is_coaster() { "The train waits here for people." } else { "Trains stop here for people, and then go on." }).weak());
+            let mut wait = f.wait;
+            slide(ui, "Trains wait", &mut wait, [0.0, 120.0], 1.0, " s");
+            if (wait - f.wait).abs() > 0.4 {
+                own.insert("wait".into(), wait.round().into());
+            }
         }
         Kind::Loop { radius, shift } => {
             chips(ui, "Size", radius, &[("Small", 50.0), ("Usual", 70.0), ("Large", 100.0)]);
@@ -1257,12 +1447,94 @@ fn colors(ui: &mut egui::Ui, own: &mut Own, f: &Fields, parts: [&str; 3]) {
     }
 }
 
+/// Who stands in a station or a storage.
+fn visitors(ui: &mut egui::Ui, yard: &Yard, town: &Town, piece: u32, hand: &mut Hand) {
+    let here: Vec<u32> = yard.trains().filter(|t| t.1.pieces().contains(&piece) && yard.stands(town, t.0.id)).map(|t| t.0.id).collect();
+    for id in here {
+        ui.horizontal(|ui| {
+            ui.label(format!("Train {id}: {}", yard.status(town, id).to_lowercase()));
+            let r = ui.button(if yard.stored(town, id) { "Send it out" } else { "Leave now" });
+            hand.mark("Let it go", &r);
+            if r.clicked() {
+                hand.asked.push(Ask::Depart(id));
+            }
+        });
+        ui.separator();
+    }
+}
+
+/// The window of a factory that is chosen: its trains, and the drawing board.
+fn depot(ctx: &egui::Context, town: &Town, lay: &Lay, yard: &mut Yard, hand: &mut Hand) {
+    let Some(piece) = lay.chosen.iter().next().copied().filter(|_| lay.chosen.len() == 1 && lay.tool == Tool::Select).filter(|id| town.city.solved().piece(*id).is_some_and(train::factory)) else { return };
+    let high = ctx.content_rect().height();
+    egui::Window::new("Train factory").default_pos([ctx.content_rect().right() - 630.0, 62.0]).default_width(290.0).resizable(false).show(ctx, |ui| {
+        let nets = town.city.networks();
+        let inside = yard.inside(town, piece);
+        let out: Vec<u32> = yard.trains().filter(|t| t.0.sort != Sort::Coaster && nets.get(&t.1.piece()) == nets.get(&piece)).map(|t| t.0.id).collect();
+        let picture = |ui: &mut egui::Ui, id: u32| {
+            ui.spacing_mut().item_spacing.x = 1.0;
+            let Some(s) = town.city.trains().get(&id) else { return };
+            for i in (0..s.cars).rev() {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(31.0, 28.0), egui::Sense::hover());
+                toy(ui, rect, s.wagon(i), false);
+            }
+        };
+        egui::ScrollArea::vertical().id_salt("fleet").max_height((high - 420.0).clamp(90.0, 260.0)).show(ui, |ui| {
+            ui.label(RichText::new("Ready in the factory").strong());
+            if inside.is_empty() {
+                ui.label(RichText::new("None. Build one below, or call one back.").weak());
+            }
+            for id in inside {
+                ui.horizontal(|ui| picture(ui, id));
+                ui.horizontal(|ui| {
+                    ui.label(format!("Train {id}"));
+                    let b = ui.add(egui::Button::new(RichText::new("Send out").strong()).fill(Color32::from_rgb(40, 120, 60)));
+                    hand.mark(&format!("Send out {id}"), &b);
+                    if b.clicked() {
+                        hand.asked.push(Ask::Depart(id));
+                    }
+                    let b = ui.selectable_label(yard.draft.of == Some(id), "Change");
+                    hand.mark(&format!("Change {id}"), &b);
+                    if b.clicked() {
+                        let s = &town.city.trains()[&id];
+                        yard.draft = train::Draft { made: (0..s.cars).map(|i| s.wagon(i)).collect(), at: 0, of: Some(id) };
+                    }
+                    let b = ui.button("Scrap").on_hover_text("Takes it apart, for good");
+                    hand.mark(&format!("Scrap {id}"), &b);
+                    if b.clicked() {
+                        hand.asked.push(Ask::Scrap(id));
+                    }
+                });
+            }
+            if !out.is_empty() {
+                ui.label(RichText::new("Out on the track").strong());
+            }
+            for id in out {
+                ui.horizontal(|ui| {
+                    ui.label(format!("Train {id}: {}", yard.status(town, id).to_lowercase()));
+                    if yard.trains().any(|t| t.0.id == id && t.1.goal().is_none()) {
+                        let b = ui.button("Call back");
+                        hand.mark(&format!("Call back {id}"), &b);
+                        if b.clicked() {
+                            hand.asked.push(Ask::Send(id, Some(Shed::Factory)));
+                        }
+                    }
+                });
+            }
+        });
+        ui.separator();
+        // One that was sent out or taken apart is no longer on the board.
+        yard.draft.of = yard.draft.of.filter(|id| town.city.berths.get(id).is_some_and(|b| b.inside));
+        board(ui, yard, piece, hand);
+    });
+}
+
 /// The drawing board of a factory: the train, vehicle by vehicle.
-fn board(ui: &mut egui::Ui, yard: &mut Yard, town: &Town, factory: u32, hand: &mut Hand) {
-    let old = yard.on(town, factory).is_some();
+fn board(ui: &mut egui::Ui, yard: &mut Yard, factory: u32, hand: &mut Hand) {
     let d = &mut yard.draft;
     d.at = d.at.min(d.made.len() - 1);
-    ui.label("Your train. Click a vehicle to change it.");
+    ui.label(RichText::new(d.of.map_or("Build a train".into(), |id| format!("Change train {id}"))).strong());
+    ui.label("Click a vehicle to change it.");
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 2.0;
         // The engine goes to the right, like on the track.
@@ -1312,12 +1584,26 @@ fn board(ui: &mut egui::Ui, yard: &mut Yard, town: &Town, factory: u32, hand: &m
             d.at -= 1;
         }
     });
-    let text = if old { "Build it in place of the old train" } else { "Build this train" };
-    let r = ui.add(egui::Button::new(RichText::new(text).strong()).fill(Color32::from_rgb(40, 120, 60)));
-    hand.mark("Build this train", &r);
-    if r.on_hover_text("It starts from here. Key T").clicked() {
-        hand.asked.push(Ask::Make(factory));
-    }
+    ui.horizontal(|ui| {
+        let green = |text: &str| egui::Button::new(RichText::new(text).strong()).fill(Color32::from_rgb(40, 120, 60));
+        if let Some(id) = d.of {
+            let r = ui.add(green("Keep the changes"));
+            hand.mark("Keep the changes", &r);
+            if r.clicked() {
+                hand.asked.push(Ask::Change(id));
+            }
+            if hand.button(ui, true, "Leave it as it was", "") {
+                d.of = None;
+            }
+            return;
+        }
+        let r = ui.add(green("Build and send out"));
+        hand.mark("Build this train", &r);
+        if r.on_hover_text("It starts from here. Key T").clicked() {
+            hand.asked.push(Ask::Make(factory, true));
+        }
+        hand.ask(ui, true, "Build only", "It stays in the factory until you send it out", Ask::Make(factory, false));
+    });
 }
 
 /// A small picture of a vehicle that looks to the right.
@@ -1398,16 +1684,24 @@ fn editor(ctx: &egui::Context, memory: &mut Memory, town: &Town, kit: &Kit, lay:
                 ui.label(RichText::new(title).strong());
                 let (mut kind, mut own) = (first.kind.clone(), first.own.clone());
                 if let [p] = chosen[..] {
-                    let n = town.city.solved().piece(p.id).map_or(1, sim::ways);
-                    if n > 1 {
-                        ui.horizontal(|ui| {
-                            ui.label("Trains go");
-                            sides(ui, town, p.id, None, false, hand);
+                    let points = town.city.solved().piece(p.id).map(|p| p.points()).unwrap_or_default();
+                    // The first one is the last to be marked, for scripts.
+                    for (i, k) in points.iter().enumerate().rev() {
+                        let at = track::End(p.id, *k);
+                        let row = ui.horizontal_wrapped(|ui| {
+                            ui.label(if points.len() > 1 { format!("Bar {}", points.len() - i) } else { "Trains go".into() });
+                            sides(ui, town, at, false, hand);
+                            modes(ui, town, at, hand);
                         });
+                        if row.response.contains_pointer() {
+                            ui.data_mut(|d| d.insert_temp(egui::Id::new("point"), Some(at)));
+                        }
                     }
-                    if town.city.solved().piece(p.id).is_some_and(train::factory) {
-                        board(ui, yard, town, p.id, hand);
+                    if !points.is_empty() {
                         ui.separator();
+                    }
+                    if matches!(p.kind, Kind::Station { .. }) {
+                        visitors(ui, yard, town, p.id, hand);
                     }
                     shape(ui, &mut kind, &mut own, base, unit);
                     ui.separator();

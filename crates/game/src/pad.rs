@@ -30,11 +30,12 @@ pub struct Pad {
 }
 
 /// What its buttons do, for the player to read.
-pub const HELP: [(&str, &str); 11] = [
+pub const HELP: [(&str, &str); 12] = [
     ("Left stick", "The pointer. At the edge, the view moves"),
     ("Right stick", "Turn and tilt, or look around in a seat"),
     ("Triggers", "Zoom, or scroll in a window"),
     ("A", "Click, and hold to drag"),
+    ("Press the right stick", "The menu of what is chosen"),
     ("B", "Stop what you do, or get out"),
     ("X", "Lay the blue piece, or the next seat"),
     ("Y", "Ride, or get out"),
@@ -49,7 +50,7 @@ pub fn words(text: &str, on: bool) -> String {
     if !on {
         return text.into();
     }
-    [("Press Enter", "Press X"), ("press Enter", "press X"), ("press T", "press View"), ("press F", "press Y"), ("press V", "press X"), ("R: ", "LB, RB: "), ("Esc: ", "B: "), ("Drag to look around", "Look around with the right stick")].iter().fold(text.into(), |t, (a, b)| t.replace(a, b))
+    [("Press Enter", "Press X"), ("press Enter", "press X"), ("press T", "press View"), ("press F", "press Y"), ("press V", "press X"), ("R: ", "LB, RB: "), ("Esc: ", "B: "), ("Right-click: ", "Press the right stick: "), ("right-click for", "press the right stick for"), ("Drag to look around", "Look around with the right stick")].iter().fold(text.into(), |t, (a, b)| t.replace(a, b))
 }
 
 /// Writes what a mouse would.
@@ -69,8 +70,8 @@ impl Mouse<'_> {
         self.moved.write(m);
     }
 
-    pub fn press(&mut self, window: Entity, down: bool) {
-        let b = MouseButtonInput { button: MouseButton::Left, state: if down { ButtonState::Pressed } else { ButtonState::Released }, window };
+    pub fn press(&mut self, window: Entity, button: MouseButton, down: bool) {
+        let b = MouseButtonInput { button, state: if down { ButtonState::Pressed } else { ButtonState::Released }, window };
         self.all.write(b.into());
         self.button.write(b);
     }
@@ -89,16 +90,17 @@ fn curve(v: Vec2) -> Vec2 {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn drive(pads: Query<&Gamepad>, mut pad: ResMut<Pad>, view: Res<View>, pointer: Res<Pointer>, mut window: Single<(Entity, &Window, &mut CursorOptions), With<PrimaryWindow>>, mut real: MessageReader<MouseMotion>, mut seen: Local<Option<Vec2>>, mut held: Local<bool>, mut mouse: Mouse, time: Res<Time<Real>>) {
+fn drive(pads: Query<&Gamepad>, mut pad: ResMut<Pad>, view: Res<View>, pointer: Res<Pointer>, mut window: Single<(Entity, &Window, &mut CursorOptions), With<PrimaryWindow>>, mut real: MessageReader<MouseMotion>, mut seen: Local<Option<Vec2>>, mut held: Local<[bool; 2]>, mut mouse: Mouse, time: Res<Time<Real>>) {
     let dt = time.delta_secs().min(0.05);
     let (id, look, options) = &mut *window;
     let size = look.size();
-    let (mut left, mut right, mut zoom, mut down, mut any) = (Vec2::ZERO, Vec2::ZERO, 0.0, false, false);
+    let (mut left, mut right, mut zoom, mut down, mut any) = (Vec2::ZERO, Vec2::ZERO, 0.0, [false; 2], false);
     for p in &pads {
         left += p.left_stick() * Vec2::new(1.0, -1.0);
         right += p.right_stick() * Vec2::new(1.0, -1.0);
         zoom += p.get(GamepadButton::RightTrigger2).unwrap_or(0.0) - p.get(GamepadButton::LeftTrigger2).unwrap_or(0.0);
-        down |= p.pressed(GamepadButton::South);
+        down[0] |= p.pressed(GamepadButton::South);
+        down[1] |= p.pressed(GamepadButton::RightThumb);
         any |= p.get_pressed().next().is_some();
     }
     let (left, right) = (curve(left), curve(right));
@@ -116,10 +118,12 @@ fn drive(pads: Query<&Gamepad>, mut pad: ResMut<Pad>, view: Res<View>, pointer: 
     } else if seen.is_none() {
         pad.at = size / 2.0;
     }
-    if *held != down {
-        *held = down;
-        mouse.point(*id, pad.at);
-        mouse.press(*id, down);
+    for (i, b) in [MouseButton::Left, MouseButton::Right].into_iter().enumerate() {
+        if held[i] != down[i] {
+            held[i] = down[i];
+            mouse.point(*id, pad.at);
+            mouse.press(*id, b, down[i]);
+        }
     }
     (pad.turn, pad.go) = (Vec2::ZERO, Vec2::ZERO);
     if !on {

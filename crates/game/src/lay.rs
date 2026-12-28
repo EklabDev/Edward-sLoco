@@ -5,6 +5,7 @@ use crate::camera::View;
 use crate::house::{Looks, stand, thing_at};
 use crate::kit::{self, Kit};
 use crate::streets::{self, Streets};
+use crate::bars::Bars;
 use crate::train::{self, Yard};
 use crate::{Ask, Pointer, Step, Town, toy};
 use bevy::math::DVec3;
@@ -17,9 +18,8 @@ use world::{Clip, Command, Dab, Laid, On, Put, Thing, Way, to_track, to_world};
 pub fn plugin(app: &mut App) {
     app.init_resource::<Lay>()
         .init_resource::<Ghost>()
-        .init_resource::<Signs>()
         .add_systems(Startup, setup)
-        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), (arrows, signs, ring).in_set(Step::Look)));
+        .add_systems(Update, ((keys, mouse).chain().in_set(Step::Input), (change, plan, haunt).chain().in_set(Step::Change), (arrows, ring).in_set(Step::Look)));
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -78,6 +78,12 @@ pub struct Lay {
     /// The direction of what is not attached.
     yaw: f64,
     pub chosen: BTreeSet<u32>,
+    /// Every click chooses one more, and a drag draws a frame, without a key.
+    pub several: bool,
+    /// What the right button opened.
+    pub menu: Option<Menu>,
+    /// How far the mouse went since the right button went down.
+    turned: Option<f32>,
     /// What was copied.
     pub clip: Option<Arc<Clip>>,
     /// What is being put down.
@@ -120,6 +126,24 @@ struct Drag {
     middle: DVec3,
     from: DVec3,
     moved: bool,
+    /// How far it was turned on the way.
+    yaw: f64,
+    /// It hangs on the mouse without a button, until the next click.
+    held: bool,
+}
+
+/// The menu of the right button.
+pub struct Menu {
+    /// The point of a junction that was clicked.
+    pub point: Option<End>,
+    /// In the window, and on the land.
+    pub at: Vec2,
+    place: Option<DVec3>,
+    /// What would join the pieces that are chosen, or why nothing does. None
+    /// if there are not two of them.
+    pub bridge: Option<Result<(), String>>,
+    /// It is new, and the click that opened it is not one beside it.
+    pub fresh: bool,
 }
 
 impl Default for Lay {
@@ -132,6 +156,9 @@ impl Default for Lay {
             mine: 0,
             yaw: 0.0,
             chosen: BTreeSet::new(),
+            several: false,
+            menu: None,
+            turned: None,
             clip: None,
             hold: None,
             carried: false,
@@ -165,9 +192,22 @@ impl Lay {
 
     fn take(&mut self, tool: Tool) {
         (self.tool, self.line, self.drag, self.frame, self.mine, self.closed) = (tool, None, None, None, 0, false);
+        self.menu = None;
         if tool != Tool::Select {
             self.chosen.clear();
+            self.several = false;
         }
+    }
+
+    /// Takes what is chosen off the land, with the mouse at a place.
+    fn lift(&mut self, town: &Town, from: DVec3, held: bool) {
+        let (part, middle) = town.city.copy(&self.chosen);
+        self.drag = Some(Drag { clip: Arc::new(Clip::new(part, town.city.track())), middle, from, moved: held, yaw: 0.0, held });
+    }
+
+    /// Whether something hangs on the mouse until the next click.
+    pub fn carries(&self) -> bool {
+        self.drag.as_ref().is_some_and(|d| d.held)
     }
 
     /// After undo or redo, the hand is where it was then: building goes on from
@@ -225,9 +265,14 @@ impl Lay {
         self.own.extend(own.get("shed").map(|s| ("shed".to_string(), s.clone())));
     }
 
-    /// The frame from where it began to the mouse.
+    /// Something is going on with the mouse, or a menu is open.
+    pub fn is_busy(&self) -> bool {
+        self.frame.is_some() || self.menu.is_some() || self.drag.as_ref().is_some_and(|d| d.moved)
+    }
+
+    /// The frame from where it began to the mouse, also over a panel.
     pub fn frame(&self, pointer: &Pointer) -> Option<Rect> {
-        Some(Rect::from_corners(self.frame?, pointer.at?))
+        Some(Rect::from_corners(self.frame?, pointer.last?))
     }
 }
 
@@ -254,7 +299,7 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, town: Res<Town>, pointer: Res<Pointer>,
             KeyCode::KeyA if command => Ask::All,
             _ if command => continue,
             KeyCode::Space => Ask::Go,
-            KeyCode::KeyX => Ask::Switch(None),
+            KeyCode::KeyX => Ask::Switch,
             KeyCode::KeyF => if sky { Ask::Ride } else { Ask::Leave },
             KeyCode::KeyV => Ask::NextSeat,
             KeyCode::KeyM => Ask::Mute,
@@ -277,12 +322,16 @@ fn keys(keys: Res<ButtonInput<KeyCode>>, town: Res<Town>, pointer: Res<Pointer>,
             KeyCode::KeyR => Ask::Turn(if shift { 15.0 } else { -15.0 }),
             KeyCode::KeyC => Ask::Close,
             KeyCode::KeyL => Ask::Connected,
+            KeyCode::KeyG if lay.chosen.is_empty() => continue,
+            KeyCode::KeyG => Ask::Carry,
+            KeyCode::KeyJ => Ask::Bridge,
             KeyCode::KeyB => match lay.chosen.iter().next() {
                 Some(id) if lay.chosen.len() == 1 => Ask::Open(*id),
                 _ => continue,
             },
+            // The train of a roller coaster comes and goes. Others go home by themselves.
             KeyCode::KeyT => match Yard::site(&town, &lay).and_then(|p| yard.on(&town, p)) {
-                Some(id) if yard.run().is_some_and(|r| r.id == id) => Ask::Train(0),
+                Some(id) if yard.run().is_some_and(|r| r.id == id && r.sort == Sort::Coaster) => Ask::Train(0),
                 _ => Ask::NewTrain,
             },
             _ => continue,
@@ -307,7 +356,10 @@ fn end_at(town: &Town, camera: &Camera, eye: &GlobalTransform, at: Vec2, but: Op
 fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
     let mut best: Option<(u32, f32)> = None;
     for p in &town.city.solved().pieces {
-        let half = (p.fields.half() * world::SCALE) as f32;
+        // The hall over it belongs to it.
+        let hall = matches!(p.kind, Kind::Station { .. }) && p.fields.shed != track::Shed::None;
+        let half = ((p.fields.half() + if hall { 26.0 } else { 0.0 }) * world::SCALE) as f32;
+        let up = Vec3::Y * if hall { half * 0.5 } else { 0.0 };
         for r in &p.routes {
             // Nothing of it can be nearer than this.
             let l = r.length();
@@ -317,7 +369,7 @@ fn piece_at(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
             }
             let n = (l / 20.0).ceil() as usize;
             for s in (0..=n).map(|i| r.spot(l * i as f64 / n.max(1) as f64)) {
-                let to = to_world(s.p) - ray.origin;
+                let to = to_world(s.p) + up - ray.origin;
                 let along = to.dot(*ray.direction);
                 if along > 0.0 && (to - *ray.direction * along).length() < half && best.is_none_or(|b| along < b.1) {
                     best = Some((p.id, along));
@@ -361,7 +413,11 @@ fn under(town: &Town, ray: Ray3d) -> Option<(u32, f32)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, mut yard: ResMut<Yard>, cars: Res<Streets>, mut lay: ResMut<Lay>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
+fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>, pointer: Res<Pointer>, mut view: ResMut<View>, town: Res<Town>, mut yard: ResMut<Yard>, cars: Res<Streets>, mut lay: ResMut<Lay>, bars: Res<Bars>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>, mut ask: MessageWriter<Ask>) {
+    // Nothing stays from a button that is not held anymore.
+    if !buttons.pressed(MouseButton::Left) && !buttons.just_released(MouseButton::Left) {
+        (lay.down, lay.frame) = (None, None);
+    }
     if *view != View::Sky {
         return;
     }
@@ -374,7 +430,43 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
         return;
     }
     let ray = pointer.at.and_then(|at| Some((at, camera.viewport_to_world(eye, at).ok()?)));
+    // The right button turns the view. A click without moving opens the menu.
+    if buttons.just_pressed(MouseButton::Right) {
+        (lay.menu, lay.turned) = (None, pointer.at.map(|_| 0.0));
+    }
+    if let Some(t) = &mut lay.turned {
+        *t += pointer.by.length();
+    }
+    if buttons.just_released(MouseButton::Right) && lay.turned.take().is_some_and(|t| t < 8.0) && let Some((at, ray)) = ray.filter(|_| lay.tool != Tool::Land && lay.drag.is_none() && !lay.carried) {
+        if lay.tool != Tool::Select {
+            lay.take(Tool::Select);
+        }
+        if let Some((point, _)) = bars.over {
+            lay.menu = Some(Menu { point: Some(point), at, place: None, bridge: None, fresh: true });
+            return;
+        }
+        // What is under the mouse, unless it is one of many already.
+        if let Some((id, _)) = under(&town, ray).filter(|p| !lay.chosen.contains(&p.0)) {
+            if !shift && !command && !lay.several {
+                lay.chosen.clear();
+            }
+            lay.chosen.insert(id);
+        }
+        let tracks = lay.chosen.iter().filter(|id| town.city.track().piece(**id).is_some()).count();
+        let bridge = (tracks > 1).then(|| town.city.bridge(&lay.chosen).map(|_| ()));
+        lay.menu = Some(Menu { point: None, at, place: town.city.ground().hit(ray.origin, *ray.direction).map(to_track), bridge, fresh: true });
+        return;
+    }
+    // A click beside the menu only closes it.
+    if buttons.just_pressed(MouseButton::Left) && pointer.at.is_some() && lay.menu.take().is_some() {
+        return;
+    }
+    let shift = shift || lay.several && lay.tool == Tool::Select;
     if buttons.just_released(MouseButton::Left) {
+        // A tap on a trackpad can begin and end in the same picture.
+        if buttons.just_pressed(MouseButton::Left) && !lay.carried {
+            lay.down = pointer.at;
+        }
         let still = lay.down.take().zip(pointer.at).is_some_and(|(a, b)| a.distance(b) < 5.0);
         let frame = lay.frame(&pointer);
         lay.frame = None;
@@ -400,6 +492,12 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
             lay.chosen.extend(town.city.things().values().filter(inside).map(|t| t.id));
         } else if let Some((at, ray)) = ray.filter(|_| still) {
             match lay.tool {
+                Tool::Select if bars.over.is_some() && !shift && !command => {
+                    let (at, way) = bars.over.unwrap();
+                    let n = town.city.solved().piece(at.0).map_or(1, |p| p.from(at.1).len());
+                    // The one that is set goes on to the next, and another one is what is clicked.
+                    ask.write(Ask::Throw(at, if way == town.city.switch(at) { (way + 1) % n } else { way }));
+                }
                 Tool::Select => {
                     let car = train::hit(&yard, ray);
                     let piece = under(&town, ray);
@@ -460,12 +558,13 @@ fn mouse(buttons: Res<ButtonInput<MouseButton>>, keys: Res<ButtonInput<KeyCode>>
         lay.down = Some(at);
         match lay.tool {
             Tool::Draw => lay.line = place.map(|p| Line { from: end_at(&town, camera, eye, at, None, Some(lay.sort())), to: None, round: false, points: vec![p] }),
-            Tool::Select if shift => lay.frame = Some(at),
+            Tool::Select if lay.carries() => {}
             Tool::Select => {
-                let hit = under(&town, ray).filter(|p| lay.chosen.contains(&p.0));
+                let hit = under(&town, ray).filter(|p| lay.chosen.contains(&p.0) && (!shift || lay.several));
                 if let (Some(_), Some(from)) = (hit, place) {
-                    let (part, middle) = town.city.copy(&lay.chosen);
-                    lay.drag = Some(Drag { clip: Arc::new(Clip::new(part, town.city.track())), middle, from, moved: false });
+                    lay.lift(&town, from, false);
+                } else if shift {
+                    lay.frame = Some(at);
                 }
             }
             _ => {}
@@ -509,8 +608,8 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
         Tool::Land | Tool::House => None,
         Tool::Select => lay.drag.as_ref().filter(|d| d.moved).and_then(|d| {
             let at = city.onto(d.middle + place()? - d.from);
-            let beside = || city.beside(&d.clip, at, &lay.chosen).filter(|_| !lay.free).map(|(at, yaw)| Put::Ground(at, yaw));
-            let put = city.snap(&d.clip, at, 0.0, &lay.chosen, SNAP).or_else(beside).unwrap_or(Put::Ground(at, 0.0));
+            let beside = || city.beside(&d.clip, at, &lay.chosen).filter(|_| !lay.free && d.yaw == 0.0).map(|(at, yaw)| Put::Ground(at, yaw));
+            let put = city.snap(&d.clip, at, d.yaw, &lay.chosen, SNAP).or_else(beside).unwrap_or(Put::Ground(at, d.yaw));
             Some(Command::Move(lay.chosen.clone(), put))
         }),
         Tool::Draw => lay.line.as_ref().and_then(|l| {
@@ -582,15 +681,22 @@ fn plan(mut lay: ResMut<Lay>, town: Res<Town>, pointer: Res<Pointer>, view: Res<
     };
 }
 
-fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<Town>, kit: Res<Kit>, yard: Res<Yard>, view: Res<View>, time: Res<Time<Real>>) {
+#[allow(clippy::too_many_arguments)]
+fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<Town>, kit: Res<Kit>, yard: Res<Yard>, bars: Res<Bars>, view: Res<View>, time: Res<Time<Real>>, pointer: Res<Pointer>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>) {
     let lay = &mut *lay;
     for a in asked.read() {
+        let menu = lay.menu.take();
         let empty = || Err("Choose some pieces first.".to_string());
         let command = match a {
             Ask::Tool(t) => {
                 let house = lay.house();
+                // Once more, when there is nothing else to stop: nothing is chosen.
+                if *t == Tool::Select && lay.tool == Tool::Select && !lay.several && !lay.is_busy() {
+                    lay.chosen.clear();
+                }
                 lay.take(*t);
                 if *t == Tool::Select {
+                    lay.several = false;
                     lay.chosen.extend(house);
                 }
                 if *t == Tool::Join {
@@ -661,6 +767,10 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 continue;
             }
             Ask::Turn(by) => {
+                if let Some(d) = lay.drag.as_mut().filter(|d| d.moved) {
+                    d.yaw = (d.yaw + by).rem_euclid(360.0);
+                    continue;
+                }
                 if lay.tool == Tool::Select && !lay.chosen.is_empty() {
                     let (_, middle) = town.city.copy(&lay.chosen);
                     Ok(Command::Move(lay.chosen.clone(), Put::Ground(middle, *by)))
@@ -766,6 +876,27 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 }
             }
             Ask::Close => town.city.closing(lay.end),
+            Ask::Bridge => town.city.bridge(&lay.chosen),
+            Ask::Several(on) => {
+                lay.take(Tool::Select);
+                lay.several = *on;
+                continue;
+            }
+            Ask::Carry => {
+                if lay.chosen.is_empty() {
+                    town.say(&time, "Choose some pieces first.", true);
+                    continue;
+                }
+                // From where the menu was opened, or from the mouse.
+                let hit = || {
+                    let ray = camera.0.viewport_to_world(camera.1, pointer.at?).ok()?;
+                    town.city.ground().hit(ray.origin, *ray.direction).map(to_track)
+                };
+                let from = menu.and_then(|m| m.place).or_else(hit).unwrap_or_else(|| town.city.copy(&lay.chosen).1);
+                lay.take(Tool::Select);
+                lay.lift(&town, from, true);
+                continue;
+            }
             Ask::Example => Ok(Command::Lay(world::City::example())),
             Ask::Edit(list, stroke) => {
                 if let Err(e) = town.city.apply_in(Command::Edit(list.clone()), Some(*stroke)) {
@@ -773,16 +904,33 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 }
                 continue;
             }
-            Ask::Throw(id, way) => Ok(Command::Switch(*id, *way)),
-            Ask::Switch(id) => {
-                // The one that is chosen, or the next one ahead of the train.
-                let one = || if *view == View::Sky { lay.chosen.iter().copied().find(|id| town.city.solved().piece(*id).is_some_and(|p| sim::ways(p) > 1)) } else { yard.junction() };
-                match id.or_else(one).and_then(|id| town.city.solved().piece(id)) {
-                    Some(p) => {
-                        let now = town.city.switches().get(&p.id).copied().unwrap_or(0);
-                        Ok(Command::Switch(p.id, (now + 1) % sim::ways(p)))
+            Ask::Throw(at, _) | Ask::Auto(at, _) if yard.is_held(*at) && !matches!(a, Ask::Auto(..)) => Err("A train is on this junction. Wait until it is through.".into()),
+            Ask::Throw(at, way) => Ok(Command::Switch(*at, *way)),
+            Ask::Auto(at, on) => {
+                town.say(&time, if *on { "Automatic: it goes to the next way after every train." } else { "Manual: it stays as you set it." }, false);
+                Ok(Command::Auto(*at, *on))
+            }
+            Ask::Switch => {
+                // The one under the mouse, the only one of what is chosen, or the
+                // next one ahead of the train.
+                let one = || -> Result<End, &str> {
+                    if *view != View::Sky {
+                        return yard.ahead().ok_or("There is no junction ahead.");
                     }
-                    None => Err(if *view == View::Sky { "Choose a junction first.".into() } else { "There is no junction ahead.".into() }),
+                    if let Some(o) = bars.over {
+                        return Ok(o.0);
+                    }
+                    let all: Vec<End> = lay.chosen.iter().filter_map(|id| town.city.solved().piece(*id)).flat_map(|p| p.points().into_iter().map(|k| End(p.id, k))).collect();
+                    match all[..] {
+                        [] => Err("Choose a junction first, or click its yellow bar."),
+                        [e] => Ok(e),
+                        _ => Err("This junction has several bars. Click the one that you want to set."),
+                    }
+                };
+                match one() {
+                    Ok(at) if yard.is_held(at) => Err("A train is on this junction. Wait until it is through.".into()),
+                    Ok(at) => Ok(Command::Switch(at, (town.city.switch(at) + 1) % town.city.solved().piece(at.0).map_or(1, |p| p.from(at.1).len()).max(1))),
+                    Err(e) => Err(e.into()),
                 }
             }
             Ask::Remove => {
@@ -805,14 +953,13 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                 continue;
             }
         };
-        let (lays, places, throws) = (matches!(command, Command::Lay(_) | Command::Splice(_)), matches!(command, Command::Place(..)), if let Command::Switch(id, w) = command { Some((id, w)) } else { None });
+        let (lays, places, throws) = (matches!(command, Command::Lay(_) | Command::Splice(_)), matches!(command, Command::Place(..)), if let Command::Switch(at, w) = command { Some((at, w)) } else { None });
         let into = matches!(command, Command::Splice(_));
         let was_open = !town.city.solved().open.is_empty();
         match town.city.apply(command) {
             Ok(new) => {
-                if let Some((id, w)) = throws {
-                    let from = yard.ahead().filter(|e| *view != View::Sky && e.0 == id).map(|e| e.1);
-                    let sides = town.city.solved().piece(id).map(|p| sim::sides(p, from)).unwrap_or_default();
+                if let Some((at, w)) = throws {
+                    let sides = town.city.solved().piece(at.0).map(|p| sim::sides(p, at.1)).unwrap_or_default();
                     if let Some(s) = sides.get(w % sides.len().max(1)) {
                         town.say(&time, format!("The junction is set: {}.", s.to_lowercase()), false);
                     }
@@ -831,6 +978,10 @@ fn change(mut asked: MessageReader<Ask>, mut lay: ResMut<Lay>, mut town: ResMut<
                     let other = || town.city.solved().open.iter().filter(|_| new.len() > 1).rfind(|e| new.contains(&e.0)).copied();
                     lay.end = next.or_else(other);
                     lay.mine = 0;
+                }
+                if *a == Ask::Bridge {
+                    lay.chosen = new.iter().copied().collect();
+                    town.say(&time, "The two are joined.", false);
                 }
                 // A new factory is there to build a train in.
                 if let Some(id) = new.iter().copied().find(|id| lays && town.city.solved().piece(*id).is_some_and(crate::train::factory)) {
@@ -991,26 +1142,9 @@ fn placed(t: &Thing, at: DVec3, yaw: f64) -> Thing {
     Thing { at: (at + track::turn(t.at, yaw)).with_z(0.0), yaw: t.yaw + yaw, ..t.clone() }
 }
 
-/// Shows the open ends, where the next piece goes, and how junctions are set.
-fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, view: Res<View>, eye: Single<&GlobalTransform, With<Camera3d>>) {
+/// Shows the open ends, and where the next piece goes.
+fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, view: Res<View>, eye: Single<&GlobalTransform, With<Camera3d>>) {
     let eye = eye.translation();
-    let blue = Color::srgb(0.2, 0.55, 1.0);
-    let ahead = if *view == View::Sky { None } else { yard.junction() };
-    for p in town.city.solved().pieces.iter().filter(|p| p.routes.len() > 1 && !p.fields.is_road()) {
-        let far = eye.distance(to_world(p.at));
-        // Far away they would only be in the way.
-        if far > 260.0 && !lay.chosen.contains(&p.id) && ahead != Some(p.id) {
-            continue;
-        }
-        let high = DVec3::Z * 10.0;
-        for way in yard.choices(p.id) {
-            let points: Vec<Vec3> = way.iter().map(|q| to_world(*q + high)).collect();
-            let color = if ahead == Some(p.id) { Color::srgb(1.0, 0.55, 0.1) } else { blue };
-            gizmos.linestrip(points.iter().copied(), color);
-            let [.., a, b] = points[..] else { continue };
-            gizmos.arrow(a, b, color).with_tip_length(1.4);
-        }
-    }
     if *view != View::Sky || lay.tool == Tool::Select && lay.drag.is_none() {
         return;
     }
@@ -1024,47 +1158,6 @@ fn arrows(mut gizmos: Gizmos, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, v
         let long = (eye.distance(at) * 0.045).max(2.0);
         let color = if lay.end == Some(*e) && matches!(lay.tool, Tool::Piece | Tool::Join) { Color::srgb(1.0, 0.55, 0.1) } else { Color::srgb(0.1, 0.75, 0.3) };
         gizmos.arrow(at, at + toy::direction(p.dir()) * long, color).with_tip_length(long * 0.4);
-    }
-}
-
-/// Where junctions are in the window, and which way they are set there. Each
-/// has a button, to set it without looking for the key.
-#[derive(Resource, Default)]
-pub struct Signs(pub Vec<Sign>);
-
-pub struct Sign {
-    pub id: u32,
-    pub at: Vec2,
-    pub way: Vec2,
-}
-
-fn signs(mut signs: ResMut<Signs>, lay: Res<Lay>, town: Res<Town>, yard: Res<Yard>, view: Res<View>, camera: Single<(&Camera, &GlobalTransform), With<Camera3d>>) {
-    signs.0.clear();
-    // With something in the hand, they would be in its way.
-    if *view != View::Sky || lay.tool != Tool::Select || lay.drag.is_some() || lay.frame.is_some() {
-        return;
-    }
-    let (camera, eye) = *camera;
-    let size = camera.logical_viewport_size().unwrap_or_default();
-    let mut all: Vec<(f32, Sign)> = vec![];
-    for p in town.city.solved().pieces.iter().filter(|p| p.routes.len() > 1 && sim::ways(p) > 1) {
-        let far = eye.translation().distance(to_world(p.at));
-        if far > 330.0 {
-            continue;
-        }
-        let Some([a, .., b]) = yard.choices(p.id).into_iter().next().and_then(|w| Some([*w.first()?, w[w.len() / 2], *w.last()?])) else { continue };
-        let spot = |q: DVec3| camera.world_to_viewport(eye, to_world(q) + Vec3::Y * 2.5).ok();
-        let (Some(a), Some(b)) = (spot(a), spot(b)) else { continue };
-        if a.cmpge(Vec2::splat(16.0)).all() && a.cmplt(size - 16.0).all() {
-            all.push((far, Sign { id: p.id, at: a, way: (b - a).normalize_or(Vec2::NEG_Y) }));
-        }
-    }
-    all.sort_by(|a, b| a.0.total_cmp(&b.0));
-    // Those of a busy station would cover each other.
-    for (_, s) in all {
-        if signs.0.len() < 40 && signs.0.iter().all(|o| o.at.distance(s.at) > 30.0) {
-            signs.0.push(s);
-        }
     }
 }
 

@@ -106,8 +106,10 @@ click
 key KeyT
 expect cars 3
 wait 1
+# Its factory goes, and the train stays on the track that is left.
 cmd KeyZ
-expect cars 0
-cmd KeyZ
+wait 0.3
+expect pieces 3
+expect cars 3
 cmd KeyZ
 expect pieces 2
