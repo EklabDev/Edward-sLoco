@@ -1,19 +1,22 @@
 # Tests the game, builds it, and plays it by script.
-# Every push checks macOS. Windows takes long, so it only runs when started by
-# hand: "Run workflow" in the Actions tab, or `gh workflow run check.yml`.
+# Only runs when started by hand, to save Actions minutes: "Run workflow" in the
+# Actions tab, or `gh workflow run check.yml -f system=macOS` (or Windows).
 name: Check
 
 on:
-  push:
-    branches: [main]
-  pull_request:
   workflow_dispatch:
+    inputs:
+      system:
+        description: System to check
+        type: choice
+        options: [macOS, Windows]
+        default: macOS
 
 permissions:
   contents: read
 
 concurrency:
-  group: check-${{ github.event_name }}-${{ github.ref }}
+  group: check-${{ inputs.system }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -23,8 +26,8 @@ env:
 
 jobs:
   check:
-    name: ${{ github.event_name == 'workflow_dispatch' && 'Windows' || 'macOS' }}
-    runs-on: ${{ github.event_name == 'workflow_dispatch' && 'windows-latest' || 'macos-26' }}
+    name: ${{ inputs.system }}
+    runs-on: ${{ inputs.system == 'Windows' && 'windows-latest' || 'macos-26' }}
     timeout-minutes: 90
     defaults:
       run:

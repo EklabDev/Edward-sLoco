@@ -24,10 +24,10 @@ cargo run --release -- --play tests/speed.txt
 
 `rust-toolchain.toml` chooses the Apple Silicon toolchain. On Windows, set `RUSTUP_TOOLCHAIN=stable` first.
 
-GitHub checks macOS on every push. The Windows check is slow and only runs when you start it:
+GitHub checks macOS or Windows only when you start it, to save Actions minutes:
 
 ```bash
-gh workflow run check.yml
+gh workflow run check.yml -f system=macOS    # or Windows
 ```
 
 ## To give to others
