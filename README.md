@@ -36,7 +36,11 @@ gh workflow run check.yml -f system=macOS    # or Windows
 tools/pack.sh plain
 ```
 
-makes `target/pack/plain-mac/TrackGame-mac.zip`, which needs no store. It is for the kind of Mac that Rust is set up for; `rustup target add x86_64-apple-darwin` adds Intel Macs. Without a certificate from Apple, another Mac refuses it at first: open it once, then System Settings, Privacy & Security, "Open Anyway". For Windows, start `gh workflow run package.yml` and take `plain-windows` from the finished run.
+makes `target/pack/plain-mac/TrackGame-mac.zip`, which needs no store. It is for the kind of Mac that Rust is set up for; `rustup target add x86_64-apple-darwin` adds Intel Macs. Without a certificate from Apple, another Mac refuses it at first: open it once, then System Settings, Privacy & Security, "Open Anyway".
+
+To publish a version, set it in `Cargo.toml`, run `cargo check`, commit, push, and run `tools/release.sh`. It tests, signs and notarizes the game, makes the tag, and puts the zip on the GitHub releases, so other Macs open it without a warning. Versions before 1.0.0 become betas.
+
+For Windows, start `gh workflow run package.yml` and take `plain-windows` from the finished run.
 
 ## For Steam
 
