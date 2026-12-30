@@ -1,9 +1,31 @@
-# Makes the game for Windows: "plain" without any store, "windows" and
-# "demo-windows" for Steam. Only when started by hand: "Run workflow" in the Actions tab, or
-# `gh workflow run package.yml`. `tools/pack.sh` does the same on a Mac.
+# Makes the game for Windows. Only when started by hand: "Run workflow" in the Actions tab, or
+#   gh workflow run package.yml                          the store-free game, to try it
+#   gh workflow run package.yml -f release=beta-0.1.1    the same, put on that release
+#   gh workflow run package.yml -f kind=steam            both versions for Steam
+# One version takes about 50 minutes. `tools/pack.sh` does the same on a Mac.
+#
+# It is signed with Azure Artifact Signing if the repository has these variables:
+#   AZURE_CLIENT_ID, AZURE_TENANT_ID, AZURE_SUBSCRIPTION_ID    who signs in, without a password
+#   SIGNING_ENDPOINT, SIGNING_ACCOUNT, SIGNING_PROFILE         what to sign with
+# Without them, a release is refused unless "unsigned" is chosen.
 name: Package
 
-on: workflow_dispatch
+on:
+  workflow_dispatch:
+    inputs:
+      kind:
+        description: Version to make
+        type: choice
+        options: [plain, steam]
+        default: plain
+      release:
+        description: Tag of an existing release to put the plain version on, or empty
+        type: string
+        default: ''
+      unsigned:
+        description: Put it on the release even if it is not signed
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,19 +35,43 @@ env:
 
 jobs:
   windows:
-    runs-on: windows-latest
+    name: ${{ matrix.name }}
+    runs-on: windows-2025
     timeout-minutes: 90
+    permissions:
+      contents: write # to add to the release
+      id-token: write # to sign in to Azure
     defaults:
       run:
         shell: bash
     strategy:
       matrix:
-        include:
-          - { name: plain-windows, features: packed }
-          - { name: windows, features: steam }
-          - { name: demo-windows, features: "steam,demo" }
+        include: ${{ fromJSON(inputs.kind == 'steam' && '[{"name":"windows","features":"steam"},{"name":"demo-windows","features":"steam,demo"}]' || '[{"name":"plain-windows","features":"packed"}]') }}
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ inputs.release }}
+      KIND: ${{ inputs.kind }}
+      UNSIGNED: ${{ inputs.unsigned }}
+      SIGNING_ACCOUNT: ${{ vars.SIGNING_ACCOUNT }}
     steps:
+      # Before the long build, not after it.
+      - name: Check the choices
+        run: |
+          if [[ -z $TAG ]]; then exit 0; fi
+          if [[ $KIND != plain ]]; then echo "::error::Only the plain version goes on a release"; exit 1; fi
+          if [[ -z $SIGNING_ACCOUNT && $UNSIGNED != true ]]; then
+            echo "::error::Signing is not set up. Set it up, or choose unsigned"; exit 1
+          fi
+          if ! assets=$(gh release view "$TAG" --json assets --jq '.assets[].name'); then
+            echo "::error::There is no release $TAG"; exit 1
+          fi
+          if grep -qxF TrackGame-windows.zip <<< "$assets"; then
+            echo "::error::Release $TAG already has TrackGame-windows.zip"; exit 1
+          fi
       - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.release && format('refs/tags/{0}', inputs.release) || github.ref }}
       - run: rustup toolchain install stable --profile minimal
       - run: cargo build --release --locked -p trackgame --features ${{ matrix.features }}
         env:
@@ -35,7 +81,40 @@ jobs:
           mkdir pack
           cp target/release/trackgame.exe pack/TrackGame.exe
           if [[ "${{ matrix.features }}" == steam* ]]; then cp "$(find target/release/build -name steam_api64.dll | head -1)" pack/; fi
+      - name: Sign in to Azure
+        if: vars.SIGNING_ACCOUNT != ''
+        uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign the game
+        if: vars.SIGNING_ACCOUNT != ''
+        uses: azure/artifact-signing-action@v2
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.SIGNING_PROFILE }}
+          files-folder: ${{ github.workspace }}\pack
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+      - name: Check the signature
+        if: vars.SIGNING_ACCOUNT != ''
+        shell: pwsh
+        run: |
+          $s = Get-AuthenticodeSignature pack/TrackGame.exe
+          $s | Format-List Status, StatusMessage, SignerCertificate, TimeStamperCertificate
+          if ($s.Status -ne 'Valid' -or -not $s.TimeStamperCertificate) { exit 1 }
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.name }}
           path: pack
+          retention-days: 7
+      - name: Put it on the release
+        if: inputs.release != ''
+        run: |
+          (cd pack && 7z a ../TrackGame-windows.zip TrackGame.exe)
+          sha256sum TrackGame-windows.zip > TrackGame-windows.zip.sha256
+          gh release upload "$TAG" TrackGame-windows.zip TrackGame-windows.zip.sha256

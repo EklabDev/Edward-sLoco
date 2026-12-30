@@ -40,7 +40,7 @@ makes `target/pack/plain-mac/TrackGame-mac.zip`, which needs no store. It is for
 
 To publish a version, set it in `Cargo.toml`, run `cargo check`, commit, push, and run `tools/release.sh`. It tests, signs and notarizes the game, makes the tag, and puts the zip on the GitHub releases, so other Macs open it without a warning. Versions before 1.0.0 become betas.
 
-For Windows, start `gh workflow run package.yml` and take `plain-windows` from the finished run.
+For Windows, start `gh workflow run package.yml` and take `plain-windows` from the finished run, or add `-f release=beta-0.1.1` to put it on that release. The top of [package.yml](.github/workflows/package.yml) says how signing is set up.
 
 ## For Steam
 
