@@ -1,12 +1,14 @@
 #!/bin/bash
-# Makes the store-free game for Macs, signs it, has Apple notarize it, and publishes it on GitHub.
+# Makes the store-free game for Macs and Windows, signs the one for Macs, has Apple notarize it,
+# and publishes both on GitHub. `tools/pack.sh` says what the Windows build needs.
 #
 #   tools/release.sh               release the version set in Cargo.toml
 #   tools/release.sh --try         only test and build, with the best certificate there is; publishes nothing
 #   tools/release.sh --skip-tests  leave out the tests, which open the game's window for some minutes
 #
 # Before a release: set the new version in Cargo.toml, run `cargo check`, commit, and push.
-# The script makes the tag. Versions before 1.0.0 are betas: 0.1.1 gets the tag beta-0.1.1.
+# The script makes the tag. Versions before 1.0.0 are betas: 0.1.1 gets the tag
+# beta-0.1.1, and 0.2.0 gets beta-0.2.
 
 set -euo pipefail
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
@@ -30,7 +32,7 @@ done
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "unexpected version: $version"
 tag=$version title="TrackGame $version" kind=()
-if [[ $version == 0.* ]]; then tag=beta-$version title="TrackGame beta $version" kind=(--prerelease --latest=false); fi
+if [[ $version == 0.* ]]; then tag=beta-${version%.0} title="TrackGame beta ${version%.0}" kind=(--prerelease --latest=false); fi
 
 identity=$(find_identity 'Developer ID Application')
 if [[ $try -eq 1 ]]; then
@@ -60,7 +62,11 @@ if [[ $tests -eq 1 ]]; then
   for script in tests/play/*.txt; do echo "$script"; ./target/release/trackgame --play "$script"; done
 fi
 
-step "Building and signing"
+step "Building for Windows"
+tools/pack.sh windows
+windows=target/pack/plain-windows/TrackGame-windows.zip
+
+step "Building for Macs and signing"
 if [[ $try -eq 1 ]]; then
   SIGN=$identity tools/pack.sh plain
   step "Test build done. Nothing was notarized or published"
@@ -70,21 +76,21 @@ SIGN=$identity NOTARY=$profile tools/pack.sh plain
 app=target/pack/plain-mac/TrackGame.app zip=target/pack/plain-mac/TrackGame-mac.zip
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose "$app"
-(cd "${zip%/*}" && shasum -a 256 "${zip##*/}" > "${zip##*/}.sha256")
+for z in "$zip" "$windows"; do (cd "${z%/*}" && shasum -a 256 "${z##*/}" > "${z##*/}.sha256"); done
 
 step "Publishing $tag"
 [[ -z $(git status --porcelain) && $(git rev-parse HEAD) == "$commit" ]] ||
-  die "the project changed during the build, so nothing was published. The game is in ${zip%/*}"
+  die "the project changed during the build, so nothing was published. The game is in target/pack"
 macs="a Mac with Apple Silicon (M1 or newer)"
 [[ $(lipo -archs "$app/Contents/MacOS/trackgame") != *x86_64* ]] || macs="a Mac with Apple Silicon or Intel"
 notes=$(mktemp)
 trap 'rm -f "$notes"' EXIT
 cat > "$notes" <<END
-Needs $macs and macOS 12 or later.
+**Mac:** needs $macs and macOS 12 or later. Download \`TrackGame-mac.zip\`, open it, and start TrackGame. The app is signed and notarized by Apple.
 
-Download \`TrackGame-mac.zip\`, open it, and start TrackGame. The app is signed and notarized by Apple.
+**Windows:** needs a 64-bit PC with Windows 10 or 11. Download \`TrackGame-windows.zip\`, extract it, and start TrackGame. It is not signed, so Windows may warn at the first start: choose "More info", then "Run anyway".
 END
 git rev-parse -q --verify "refs/tags/$tag" > /dev/null || git tag "$tag" "$commit"
 git push origin "refs/tags/$tag"
-gh release create "$tag" "$zip" "$zip.sha256" ${kind[@]+"${kind[@]}"} --verify-tag --title "$title" \
+gh release create "$tag" "$zip" "$zip.sha256" "$windows" "$windows.sha256" ${kind[@]+"${kind[@]}"} --verify-tag --title "$title" \
   --notes-file "$notes" --generate-notes

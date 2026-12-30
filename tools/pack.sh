@@ -2,6 +2,7 @@
 # Makes the game as players get it, on a Mac:
 #
 #   tools/pack.sh plain    without any store, and a zip of it, in target/pack/plain-mac
+#   tools/pack.sh windows  the same for Windows, without any store, in target/pack/plain-windows
 #   tools/pack.sh          for Steam, in target/pack/mac
 #   tools/pack.sh demo     the demo for Steam, in target/pack/demo-mac
 #
@@ -14,8 +15,24 @@
 #
 #   SIGN="..." NOTARY=profile tools/pack.sh
 set -e
-[[ -z $1 || $1 == plain || $1 == demo ]] || { echo "There is no \"$1\", only plain and demo."; exit 1; }
+[[ -z $1 || $1 == plain || $1 == windows || $1 == demo ]] || { echo "There is no \"$1\", only plain, windows and demo."; exit 1; }
 cd ${0:A:h}/..
+
+# Needs `brew install mingw-w64` and `rustup target add x86_64-pc-windows-gnu`.
+if [[ $1 == windows ]]; then
+  t=x86_64-pc-windows-gnu; to=target/pack/plain-windows
+  # So that players need nothing besides the game.
+  RUSTFLAGS="-C target-feature=+crt-static" cargo build --release --locked -p trackgame --features packed --target $t --target-dir target/windows
+  rm -rf $to; mkdir -p $to
+  cp target/windows/$t/release/trackgame.exe $to/TrackGame.exe
+  x86_64-w64-mingw32-strip $to/TrackGame.exe
+  own=$(x86_64-w64-mingw32-objdump -p $to/TrackGame.exe | grep -iE 'DLL Name: (lib|vcruntime|msvcp)' || true)
+  [[ -z $own ]] || { echo "Windows does not have these: $own"; exit 1; }
+  (cd $to && zip -q -X TrackGame-windows.zip TrackGame.exe)
+  echo "$to/TrackGame.exe, for x86_64"
+  exit
+fi
+
 features=steam; name=TrackGame; id=dev.eklab.trackgame; to=target/pack/mac
 if [[ $1 == demo ]]; then features=steam,demo; name="TrackGame Demo"; id=$id.demo; to=target/pack/demo-mac; fi
 if [[ $1 == plain ]]; then features=packed; to=target/pack/plain-mac; fi

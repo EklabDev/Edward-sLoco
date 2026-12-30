@@ -5153,7 +5153,7 @@ checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
 name = "sim"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "glam",
  "track",
@@ -5337,7 +5337,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "steam"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "steamworks",
 ]
@@ -5702,7 +5702,7 @@ dependencies = [
 
 [[package]]
 name = "track"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "glam",
  "serde",
@@ -5711,7 +5711,7 @@ dependencies = [
 
 [[package]]
 name = "trackgame"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "bevy",
  "bevy_egui",
@@ -6810,7 +6810,7 @@ dependencies = [
 
 [[package]]
 name = "world"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "glam",
  "serde",
