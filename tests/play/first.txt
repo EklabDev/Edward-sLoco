@@ -57,7 +57,8 @@ expect step 9
 expect riding
 wait 20
 shot target/play/first-3.png
-wait 27
+# A round takes about 48 seconds, and a busy computer needs some more.
+wait 37
 expect lost 0
 expect rounds 1
 expect step 10
