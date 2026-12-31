@@ -1,0 +1,15 @@
+# For `tools/linux/try.sh`: opens a model city, with time for a computer without a graphics card.
+wait 3
+on Cities
+wait 2
+click
+wait 3
+on Two loops
+wait 2
+click
+wait 10
+expect open 0
+expect trains 1
+expect moving
+shot target/play/linux.png
+wait 2

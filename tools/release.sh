@@ -1,6 +1,6 @@
 #!/bin/bash
-# Makes the store-free game for Macs and Windows, signs the one for Macs, has Apple notarize it,
-# and publishes both on GitHub. `tools/pack.sh` says what the Windows build needs.
+# Makes the store-free game for Macs, Windows and Linux, signs the one for Macs, has Apple notarize
+# it, and publishes all on GitHub. `tools/pack.sh` says what the builds for Windows and Linux need.
 #
 #   tools/release.sh               release the version set in Cargo.toml
 #   tools/release.sh --try         only test and build, with the best certificate there is; publishes nothing
@@ -44,6 +44,7 @@ else
     die "cannot log in to Apple's notary service. Run: xcrun notarytool store-credentials $profile"
   gh auth status > /dev/null 2>&1 || die "not logged in to GitHub. Run: gh auth login"
   [[ -z $(git status --porcelain) ]] || die "there are changes that are not committed"
+  docker info > /dev/null 2>&1 || die "Docker is not running. The Linux game is built in it"
   git fetch --quiet --tags origin
   [[ -n $(git branch --remotes --contains HEAD) ]] || die "push your commits first"
   commit=$(git rev-parse HEAD)
@@ -66,6 +67,11 @@ step "Building for Windows"
 tools/pack.sh windows
 windows=target/pack/plain-windows/TrackGame-windows.zip
 
+step "Building for Linux"
+tools/pack.sh linux
+linux=target/pack/plain-linux/TrackGame-linux.tar.gz
+[[ $tests -eq 0 ]] || tools/linux/try.sh tests/linux.txt
+
 step "Building for Macs and signing"
 if [[ $try -eq 1 ]]; then
   SIGN=$identity tools/pack.sh plain
@@ -76,7 +82,7 @@ SIGN=$identity NOTARY=$profile tools/pack.sh plain
 app=target/pack/plain-mac/TrackGame.app zip=target/pack/plain-mac/TrackGame-mac.zip
 xcrun stapler validate "$app"
 spctl --assess --type execute --verbose "$app"
-for z in "$zip" "$windows"; do (cd "${z%/*}" && shasum -a 256 "${z##*/}" > "${z##*/}.sha256"); done
+for z in "$zip" "$windows" "$linux"; do (cd "${z%/*}" && shasum -a 256 "${z##*/}" > "${z##*/}.sha256"); done
 
 step "Publishing $tag"
 [[ -z $(git status --porcelain) && $(git rev-parse HEAD) == "$commit" ]] ||
@@ -89,8 +95,10 @@ cat > "$notes" <<END
 **Mac:** needs $macs and macOS 12 or later. Download \`TrackGame-mac.zip\`, open it, and start TrackGame. The app is signed and notarized by Apple.
 
 **Windows:** needs a 64-bit PC with Windows 10 or 11. Download \`TrackGame-windows.zip\`, extract it, and start TrackGame. It is not signed, so Windows may warn at the first start: choose "More info", then "Run anyway".
+
+**Linux:** needs a 64-bit PC (x86_64) with glibc 2.31 or later (Ubuntu 20.04, Debian 11, Fedora 32 or newer), ALSA, and a graphics driver with Vulkan. Extract \`TrackGame-linux.tar.gz\` and start \`TrackGame/trackgame\`.
 END
 git rev-parse -q --verify "refs/tags/$tag" > /dev/null || git tag "$tag" "$commit"
 git push origin "refs/tags/$tag"
-gh release create "$tag" "$zip" "$zip.sha256" "$windows" "$windows.sha256" ${kind[@]+"${kind[@]}"} --verify-tag --title "$title" \
+gh release create "$tag" "$zip" "$zip.sha256" "$windows" "$windows.sha256" "$linux" "$linux.sha256" ${kind[@]+"${kind[@]}"} --verify-tag --title "$title" \
   --notes-file "$notes" --generate-notes

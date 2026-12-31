@@ -3,6 +3,7 @@
 #
 #   tools/pack.sh plain    without any store, and a zip of it, in target/pack/plain-mac
 #   tools/pack.sh windows  the same for Windows, without any store, in target/pack/plain-windows
+#   tools/pack.sh linux    the same for Linux, in target/pack/plain-linux
 #   tools/pack.sh          for Steam, in target/pack/mac
 #   tools/pack.sh demo     the demo for Steam, in target/pack/demo-mac
 #
@@ -15,7 +16,7 @@
 #
 #   SIGN="..." NOTARY=profile tools/pack.sh
 set -e
-[[ -z $1 || $1 == plain || $1 == windows || $1 == demo ]] || { echo "There is no \"$1\", only plain, windows and demo."; exit 1; }
+[[ -z $1 || $1 == plain || $1 == windows || $1 == linux || $1 == demo ]] || { echo "There is no \"$1\", only plain, windows, linux and demo."; exit 1; }
 cd ${0:A:h}/..
 
 # Needs `brew install mingw-w64` and `rustup target add x86_64-pc-windows-gnu`.
@@ -30,6 +31,21 @@ if [[ $1 == windows ]]; then
   [[ -z $own ]] || { echo "Windows does not have these: $own"; exit 1; }
   (cd $to && zip -q -X TrackGame-windows.zip TrackGame.exe)
   echo "$to/TrackGame.exe, for x86_64"
+  exit
+fi
+
+# Needs Docker, which has the Linux to build in: tools/linux/Dockerfile.
+if [[ $1 == linux ]]; then
+  t=x86_64-unknown-linux-gnu; to=target/pack/plain-linux; rust=${$(rustc --version)[(w)2]}
+  docker build -q -t trackgame-linux --build-arg RUST=$rust tools/linux
+  mkdir -p target/linux
+  docker run --rm --cpus ${CPUS:-8} --user $(id -u):$(id -g) -v $PWD:/game:ro -v $PWD/target/linux:/out -w /game \
+    -e RUSTUP_TOOLCHAIN=$rust -e CARGO_HOME=/out/cargo -e CARGO_TARGET_DIR=/out trackgame-linux \
+    sh -c "cargo build --release --locked -p trackgame --features packed --target $t && x86_64-linux-gnu-strip -o /out/trackgame /out/$t/release/trackgame"
+  rm -rf $to; mkdir -p $to/TrackGame
+  cp target/linux/trackgame tools/icon.png $to/TrackGame/
+  COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata --uid 0 --gid 0 --uname root --gname root -czf $to/TrackGame-linux.tar.gz -C $to TrackGame
+  echo "$to/TrackGame/trackgame, for x86_64"
   exit
 fi
 
